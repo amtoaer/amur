@@ -1,0 +1,93 @@
+Subject: [PATCH] dcomp: leave gogh's Unity window as the visible layer
+Only suppress ChambrDesktopCompositionWindow in Wine layered overlay mode.
+Leave the composition chain unbound in this case. GOGH_SINGLE_LAYER=0
+restores the two-window path for diagnosing regressions.
+
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -98,7 +98,7 @@
+     {
+         struct composition_visual *visual;
+         IDXGISwapChain1 *chain;
+-        if (!target->root) continue;
++        if (!target->root || target->unity_only) continue;
+         visual = impl_from_IDCompositionVisual(target->root);
+         if (!visual->content) continue;
+         hr = IUnknown_QueryInterface(visual->content, &IID_IDXGISwapChain1, (void **)&chain);
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -38,6 +38,7 @@
+     IDCompositionDevice *device;
+     IDCompositionVisual *root;
+     BOOL topmost;
++    BOOL unity_only;
+     HWND hwnd;
+     struct list entry;
+     LONG ref;
+diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
+--- a/dlls/dcomp/target.c
++++ b/dlls/dcomp/target.c
+@@ -29,6 +29,41 @@
+ static const WCHAR *wine_window_topmost_composed = L"wine_window_topmost_composed";
+ static const WCHAR *wine_window_non_topmost_composed = L"wine_window_non_topmost_composed";
+ 
++static const WCHAR previous_proc[] = L"GE_gogh_previous_proc";
++
++static LRESULT CALLBACK gogh_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
++{
++    WNDPROC proc = (WNDPROC)GetPropW(hwnd, previous_proc);
++    if (message == WM_WINDOWPOSCHANGING)
++    {
++        WINDOWPOS *pos = (WINDOWPOS *)lparam;
++        pos->flags &= ~SWP_SHOWWINDOW;
++        pos->flags |= SWP_HIDEWINDOW;
++    }
++    return CallWindowProcW(proc, hwnd, message, wparam, lparam);
++}
++
++static BOOL use_unity_window(HWND hwnd)
++{
++    WCHAR name[64], enabled[2];
++    WNDPROC proc;
++    if (GetEnvironmentVariableW(L"WINE_LAYERED_OVERLAY_ALPHA", enabled, 2) != 1 || enabled[0] != '1')
++        return FALSE;
++    if (GetEnvironmentVariableW(L"GOGH_SINGLE_LAYER", enabled, 2) == 1 && enabled[0] == '0')
++        return FALSE;
++    if (!GetClassNameW(hwnd, name, 64) || lstrcmpW(name, L"ChambrDesktopCompositionWindow"))
++        return FALSE;
++    proc = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
++    if (proc == gogh_window_proc) return TRUE;
++    if (!proc || !SetPropW(hwnd, previous_proc, (HANDLE)proc)) return FALSE;
++    if (!SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)gogh_window_proc))
++    {
++        RemovePropW(hwnd, previous_proc);
++        return FALSE;
++    }
++    return TRUE;
++}
++
+ static HRESULT STDMETHODCALLTYPE target_QueryInterface(IDCompositionTarget *iface, REFIID iid, void **out)
+ {
+     TRACE("iface %p, iid %s, out %p!\n", iface, debugstr_guid(iid), out);
+@@ -70,6 +105,11 @@
+ 
+         prop = target->topmost ? wine_window_topmost_composed : wine_window_non_topmost_composed;
+         RemovePropW(target->hwnd, prop);
++        if (target->unity_only && (WNDPROC)GetWindowLongPtrW(target->hwnd, GWLP_WNDPROC) == gogh_window_proc)
++        {
++            SetWindowLongPtrW(target->hwnd, GWLP_WNDPROC, (LONG_PTR)GetPropW(target->hwnd, previous_proc));
++            RemovePropW(target->hwnd, previous_proc);
++        }
+ 
+         EnterCriticalSection(&device->cs);
+         list_remove(&target->entry);
+@@ -154,6 +194,7 @@
+     target->IDCompositionTarget_iface.lpVtbl = &target_vtbl;
+     target->ref = 1;
+     target->hwnd = hwnd;
++    target->unity_only = use_unity_window(hwnd);
+     target->topmost = topmost;
+     target->device = &device->IDCompositionDevice_iface;
+     *new_target = &target->IDCompositionTarget_iface;

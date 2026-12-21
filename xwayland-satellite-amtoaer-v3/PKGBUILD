@@ -1,0 +1,56 @@
+pkgname=xwayland-satellite-amtoaer-v3
+_pkgname=xwayland-satellite
+pkgver=0.8.3
+pkgrel=1
+pkgdesc='[x86-64-v3] Rootless Xwayland integration with scaled input regions'
+arch=(x86_64)
+url='https://github.com/Supreeeme/xwayland-satellite'
+license=(MPL-2.0)
+depends=(glibc libgcc libxcb xcb-util-cursor xorg-xwayland)
+makedepends=(clang git rust)
+provides=("$_pkgname=$pkgver")
+conflicts=("$_pkgname" xwayland-satellite-git)
+options=(!lto)
+source=("$_pkgname-$pkgver.tar.gz::https://codeload.github.com/Supreeeme/$_pkgname/tar.gz/refs/tags/v$pkgver"
+        0001-scale-surface-input-regions.patch)
+sha256sums=('8b32873d7d740143ce9efa3cfb43c17d0176b89d2e8ffaa497db709f154fc478'
+            '0a08bbca6dd5593515f5afdaa2daba91397fe28dd759a7f441b2621b34e38e40')
+
+prepare() {
+  cd "$_pkgname-$pkgver"
+  patch -Np1 --fuzz=0 -i "$srcdir/0001-scale-surface-input-regions.patch"
+  sed -i 's|/usr/local/bin/|/usr/bin/|' resources/xwayland-satellite.service
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+_v3_flags() {
+  export RUSTFLAGS="${RUSTFLAGS//-C target-cpu=native/} -C target-cpu=x86-64-v3"
+  export CFLAGS="${CFLAGS//-march=native/} -march=x86-64-v3"
+  export CXXFLAGS="${CXXFLAGS//-march=native/} -march=x86-64-v3"
+}
+
+build() {
+  _v3_flags
+  cd "$_pkgname-$pkgver"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  export VERGEN_GIT_DESCRIBE="v$pkgver-amtoaer-v3.$pkgrel"
+  cargo build --frozen --release --features systemd
+}
+
+check() {
+  _v3_flags
+  cd "$_pkgname-$pkgver"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  export VERGEN_GIT_DESCRIBE="v$pkgver-amtoaer-v3.$pkgrel"
+  export XDG_RUNTIME_DIR="$srcdir/runtime"
+  install -dm700 "$XDG_RUNTIME_DIR"
+  cargo test --frozen --release --features systemd --lib -- --test-threads=1
+}
+
+package() {
+  cd "$_pkgname-$pkgver"
+  install -Dm755 "$srcdir/target/release/$_pkgname" -t "$pkgdir/usr/bin"
+  install -Dm644 resources/$_pkgname.service -t "$pkgdir/usr/lib/systemd/user"
+  install -Dm644 "$_pkgname.man" "$pkgdir/usr/share/man/man1/$_pkgname.1"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+}

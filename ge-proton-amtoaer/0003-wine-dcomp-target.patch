@@ -1,0 +1,1159 @@
+Subject: [PATCH] dcomp: support a single root visual with a DXGI swapchain
+Adapted from Zhiyi Zhang's Wine DComp series (0003-0017, implementation subset).
+https://list.winehq.org/hyperkitty/list/wine-devel@list.winehq.org/message/OMIIVWXQAWX7HEEEFIW4U4PCBGY3CXWT/
+Use a shared private-data GUID instead of the prototype compositor thread.
+Keep the QueryInterface reference for the lifetime of the visual content.
+The standalone winegcc build lists the new sources explicitly.
+
+diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+--- a/dlls/dcomp/device.c
++++ b/dlls/dcomp/device.c
+@@ -1,5 +1,6 @@
+ /*
+  * Copyright 2020 Nikolay Sivov for CodeWeavers
++ * Copyright 2023 Zhiyi Zhang for CodeWeavers
+  *
+  * This library is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU Lesser General Public
+@@ -16,35 +17,596 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ #include <stdarg.h>
+-
++#include <stdlib.h>
++
++#define COBJMACROS
+ #include "windef.h"
+ #include "winbase.h"
++#include "wingdi.h"
++#include "winternl.h"
++#include "initguid.h"
+ #include "objidl.h"
++#include "dcomp_private.h"
+ #include "dxgi.h"
++#include "dwmapi.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
+ 
++static HRESULT STDMETHODCALLTYPE device_QueryInterface(IDCompositionDevice *iface,
++        REFIID iid, void **out)
++{
++    struct composition_device *device = impl_from_IDCompositionDevice(iface);
++
++    TRACE("iface %p, iid %s, out %p\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown)
++            || IsEqualGUID(iid, &IID_IDCompositionDevice))
++    {
++        IUnknown_AddRef(&device->IDCompositionDevice_iface);
++        *out = &device->IDCompositionDevice_iface;
++        return S_OK;
++    }
++    else if (device->version >= 2
++            && (IsEqualGUID(iid, &IID_IDCompositionDevice2)
++            || IsEqualGUID(iid, &IID_IDCompositionDesktopDevice)))
++    {
++        IUnknown_AddRef(&device->IDCompositionDesktopDevice_iface);
++        *out = &device->IDCompositionDesktopDevice_iface;
++        return S_OK;
++    }
++
++    FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE device_AddRef(IDCompositionDevice *iface)
++{
++    struct composition_device *device = impl_from_IDCompositionDevice(iface);
++    ULONG ref = InterlockedIncrement(&device->ref);
++
++    TRACE("iface %p, ref %lu.\n", iface, ref);
++    return ref;
++}
++
++static ULONG STDMETHODCALLTYPE device_Release(IDCompositionDevice *iface)
++{
++    struct composition_device *device = impl_from_IDCompositionDevice(iface);
++    ULONG ref = InterlockedDecrement(&device->ref);
++
++    TRACE("iface %p, ref %lu.\n", iface, ref);
++
++    if (!ref)
++    {
++        DeleteCriticalSection(&device->cs);
++        free(device);
++    }
++
++    return ref;
++}
++
++static HRESULT STDMETHODCALLTYPE device_Commit(IDCompositionDevice *iface)
++{
++    static const GUID target_hwnd = {0x8b085368, 0x525e, 0x4560, {0x89,0xfb,0xb8,0xd8,0x9a,0x42,0x37,0xc1}};
++    struct composition_device *device = impl_from_IDCompositionDevice(iface);
++    struct composition_target *target;
++    HRESULT hr = S_OK;
++
++    EnterCriticalSection(&device->cs);
++    LIST_FOR_EACH_ENTRY(target, &device->targets, struct composition_target, entry)
++    {
++        struct composition_visual *visual;
++        IDXGISwapChain1 *chain;
++        if (!target->root) continue;
++        visual = impl_from_IDCompositionVisual(target->root);
++        if (!visual->content) continue;
++        hr = IUnknown_QueryInterface(visual->content, &IID_IDXGISwapChain1, (void **)&chain);
++        if (FAILED(hr)) break;
++        hr = IDXGISwapChain1_SetPrivateData(chain, &target_hwnd, sizeof(target->hwnd), &target->hwnd);
++        IDXGISwapChain1_Release(chain);
++        if (FAILED(hr)) break;
++    }
++    LeaveCriticalSection(&device->cs);
++    return hr;
++}
++
++static HRESULT STDMETHODCALLTYPE device_WaitForCommitCompletion(IDCompositionDevice *iface)
++{
++    FIXME("iface %p stub!\n", iface);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_GetFrameStatistics(IDCompositionDevice *iface,
++        DCOMPOSITION_FRAME_STATISTICS *statistics)
++{
++    FIXME("iface %p, statistics %p stub!\n", iface, statistics);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateTargetForHwnd(IDCompositionDevice *iface,
++        HWND hwnd, BOOL topmost, IDCompositionTarget **target)
++{
++    struct composition_device *device = impl_from_IDCompositionDevice(iface);
++
++    TRACE("iface %p, hwnd %p, topmost %d, target %p\n", iface, hwnd, topmost, target);
++
++    return create_target(device, hwnd, topmost, target);
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateVisual(IDCompositionDevice *iface,
++        IDCompositionVisual **visual)
++{
++    TRACE("iface %p, visual %p\n", iface, visual);
++
++    return create_visual(1, &IID_IDCompositionVisual, (void **)visual);
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateSurface(IDCompositionDevice *iface,
++        UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode,
++        IDCompositionSurface **surface)
++{
++    FIXME("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p stub!\n", iface,
++            width, height, pixel_format, alpha_mode, surface);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateVirtualSurface(IDCompositionDevice *iface,
++        UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode,
++        IDCompositionVirtualSurface **surface)
++{
++    FIXME("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p stub!\n", iface,
++            width, height, pixel_format, alpha_mode, surface);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateSurfaceFromHandle(IDCompositionDevice *iface,
++        HANDLE handle, IUnknown **surface)
++{
++    FIXME("iface %p, handle %p, surface %p stub!\n", iface, handle, surface);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateSurfaceFromHwnd(IDCompositionDevice *iface,
++        HWND hwnd, IUnknown **surface)
++{
++    FIXME("iface %p, hwnd %p, surface %p stub!\n", iface, hwnd, surface);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateTranslateTransform(IDCompositionDevice *iface,
++        IDCompositionTranslateTransform **transform)
++{
++    FIXME("iface %p, transform %p stub!\n", iface, transform);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateScaleTransform(IDCompositionDevice *iface,
++        IDCompositionScaleTransform **transform)
++{
++    FIXME("iface %p, transform %p stub!\n", iface, transform);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateRotateTransform(IDCompositionDevice *iface,
++        IDCompositionRotateTransform **transform)
++{
++    FIXME("iface %p, transform %p stub!\n", iface, transform);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateSkewTransform(IDCompositionDevice *iface,
++        IDCompositionSkewTransform **transform)
++{
++    FIXME("iface %p, transform %p stub!\n", iface, transform);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateMatrixTransform(IDCompositionDevice *iface,
++        IDCompositionMatrixTransform **transform)
++{
++    FIXME("iface %p, transform %p stub!\n", iface, transform);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateTransformGroup(IDCompositionDevice *iface,
++        IDCompositionTransform **transforms, UINT elements,
++        IDCompositionTransform **transform_group)
++{
++    FIXME("iface %p, transforms %p, elements %u, transform_group %p stub!\n", iface, transforms,
++            elements, transform_group);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateTranslateTransform3D(IDCompositionDevice *iface,
++        IDCompositionTranslateTransform3D **transform_3d)
++{
++    FIXME("iface %p, translate_transform_3d %p stub!\n", iface, transform_3d);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateScaleTransform3D(IDCompositionDevice *iface,
++        IDCompositionScaleTransform3D **transform_3d)
++{
++    FIXME("iface %p, transform_3d %p stub!\n", iface, transform_3d);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateRotateTransform3D(IDCompositionDevice *iface,
++        IDCompositionRotateTransform3D **transform_3d)
++{
++    FIXME("iface %p, transform_3d %p stub!\n", iface, transform_3d);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateMatrixTransform3D(IDCompositionDevice *iface,
++        IDCompositionMatrixTransform3D **transform_3d)
++{
++    FIXME("iface %p, transform_3d %p stub!\n", iface, transform_3d);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateTransform3DGroup(IDCompositionDevice *iface,
++        IDCompositionTransform3D **transforms_3d, UINT elements,
++        IDCompositionTransform3D **transform_3d_group)
++{
++    FIXME("iface %p, transforms_3d %p, elements %u, transform_3d_group %p stub!\n", iface,
++            transforms_3d, elements, transform_3d_group);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateEffectGroup(IDCompositionDevice *iface,
++        IDCompositionEffectGroup **effect_group)
++{
++    FIXME("iface %p, effect_group %p stub!\n", iface, effect_group);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateRectangleClip(IDCompositionDevice *iface,
++        IDCompositionRectangleClip **clip)
++{
++    FIXME("iface %p, clip %p stub!\n", iface, clip);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CreateAnimation(IDCompositionDevice *iface,
++        IDCompositionAnimation **animation)
++{
++    FIXME("iface %p, animation %p stub!\n", iface, animation);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE device_CheckDeviceState(IDCompositionDevice *iface,
++        BOOL *valid)
++{
++    FIXME("iface %p, valid %p stub!\n", iface, valid);
++    return E_NOTIMPL;
++}
++
++static const struct IDCompositionDeviceVtbl device_vtbl =
++{
++    /* IUnknown methods */
++    device_QueryInterface,
++    device_AddRef,
++    device_Release,
++    /* IDCompositionDevice methods */
++    device_Commit,
++    device_WaitForCommitCompletion,
++    device_GetFrameStatistics,
++    device_CreateTargetForHwnd,
++    device_CreateVisual,
++    device_CreateSurface,
++    device_CreateVirtualSurface,
++    device_CreateSurfaceFromHandle,
++    device_CreateSurfaceFromHwnd,
++    device_CreateTranslateTransform,
++    device_CreateScaleTransform,
++    device_CreateRotateTransform,
++    device_CreateSkewTransform,
++    device_CreateMatrixTransform,
++    device_CreateTransformGroup,
++    device_CreateTranslateTransform3D,
++    device_CreateScaleTransform3D,
++    device_CreateRotateTransform3D,
++    device_CreateMatrixTransform3D,
++    device_CreateTransform3DGroup,
++    device_CreateEffectGroup,
++    device_CreateRectangleClip,
++    device_CreateAnimation,
++    device_CheckDeviceState,
++};
++
++static HRESULT STDMETHODCALLTYPE desktop_device_QueryInterface(IDCompositionDesktopDevice *iface,
++        REFIID iid, void **out)
++{
++    struct composition_device *device = impl_from_IDCompositionDesktopDevice(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    return IDCompositionDevice_QueryInterface(&device->IDCompositionDevice_iface, iid, out);
++}
++
++static ULONG STDMETHODCALLTYPE desktop_device_AddRef(IDCompositionDesktopDevice *iface)
++{
++    struct composition_device *device = impl_from_IDCompositionDesktopDevice(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    return IDCompositionDevice_AddRef(&device->IDCompositionDevice_iface);
++}
++
++static ULONG STDMETHODCALLTYPE desktop_device_Release(IDCompositionDesktopDevice *iface)
++{
++    struct composition_device *device = impl_from_IDCompositionDesktopDevice(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    return IDCompositionDevice_Release(&device->IDCompositionDevice_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_Commit(IDCompositionDesktopDevice *iface)
++{
++    struct composition_device *device = impl_from_IDCompositionDesktopDevice(iface);
++
++    TRACE("iface %p.\n", iface);
++
++    return IDCompositionDevice_Commit(&device->IDCompositionDevice_iface);
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_WaitForCommitCompletion(IDCompositionDesktopDevice *iface)
++{
++    FIXME("iface %p stub!\n", iface);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_GetFrameStatistics(IDCompositionDesktopDevice *iface,
++        DCOMPOSITION_FRAME_STATISTICS *statistics)
++{
++    FIXME("iface %p, statistics %p stub!\n", iface, statistics);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateVisual(IDCompositionDesktopDevice *iface,
++        IDCompositionVisual2 **visual)
++{
++    TRACE("iface %p, visual %p\n", iface, visual);
++
++    return create_visual(2, &IID_IDCompositionVisual2, (void **)visual);
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateSurfaceFactory(IDCompositionDesktopDevice *iface,
++        IUnknown *rendering_device, IDCompositionSurfaceFactory **surface_factory)
++{
++    FIXME("iface %p, rendering_device %p, surface_factory %p stub!\n", iface, rendering_device,
++            surface_factory);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateSurface(IDCompositionDesktopDevice *iface,
++        UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode,
++        IDCompositionSurface **surface)
++{
++    FIXME("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p stub!\n", iface,
++            width, height, pixel_format, alpha_mode, surface);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateVirtualSurface(IDCompositionDesktopDevice *iface,
++        UINT width, UINT height, DXGI_FORMAT pixel_format, DXGI_ALPHA_MODE alpha_mode,
++        IDCompositionVirtualSurface **surface)
++{
++    FIXME("iface %p, width %u, height %u, format %#x, alpha_mode %#x, surface %p stub!\n", iface,
++            width, height, pixel_format, alpha_mode, surface);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateTranslateTransform(IDCompositionDesktopDevice *iface,
++        IDCompositionTranslateTransform **transform)
++{
++    FIXME("iface %p, transform %p stub!\n", iface, transform);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateScaleTransform(IDCompositionDesktopDevice *iface,
++        IDCompositionScaleTransform **transform)
++{
++    FIXME("iface %p, transform %p stub!\n", iface, transform);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateRotateTransform(IDCompositionDesktopDevice *iface,
++        IDCompositionRotateTransform **transform)
++{
++    FIXME("iface %p, transform %p stub!\n", iface, transform);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateSkewTransform(IDCompositionDesktopDevice *iface,
++        IDCompositionSkewTransform **transform)
++{
++    FIXME("iface %p, transform %p stub!\n", iface, transform);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateMatrixTransform(IDCompositionDesktopDevice *iface,
++        IDCompositionMatrixTransform **transform)
++{
++    FIXME("iface %p, transform %p stub!\n", iface, transform);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateTransformGroup(IDCompositionDesktopDevice *iface,
++        IDCompositionTransform **transforms, UINT elements, IDCompositionTransform **transform_group)
++{
++    FIXME("iface %p, transforms %p, elements %u, transform_group %p stub!\n", iface, transforms,
++            elements, transform_group);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateTranslateTransform3D(IDCompositionDesktopDevice *iface,
++        IDCompositionTranslateTransform3D **transform_3d)
++{
++    FIXME("iface %p, translate_transform_3d %p stub!\n", iface, transform_3d);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateScaleTransform3D(IDCompositionDesktopDevice *iface,
++        IDCompositionScaleTransform3D **transform_3d)
++{
++    FIXME("iface %p, transform_3d %p stub!\n", iface, transform_3d);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateRotateTransform3D(IDCompositionDesktopDevice *iface,
++        IDCompositionRotateTransform3D **transform_3d)
++{
++    FIXME("iface %p, transform_3d %p stub!\n", iface, transform_3d);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateMatrixTransform3D(IDCompositionDesktopDevice *iface,
++        IDCompositionMatrixTransform3D **transform_3d)
++{
++    FIXME("iface %p, transform_3d %p stub!\n", iface, transform_3d);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateTransform3DGroup(IDCompositionDesktopDevice *iface,
++        IDCompositionTransform3D **transforms_3d, UINT elements,
++        IDCompositionTransform3D **transform_3d_group)
++{
++    FIXME("iface %p, transforms_3d %p, elements %u, transform_3d_group %p stub!\n", iface,
++            transforms_3d, elements, transform_3d_group);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateEffectGroup(IDCompositionDesktopDevice *iface,
++        IDCompositionEffectGroup **effect_group)
++{
++    FIXME("iface %p, effect_group %p stub!\n", iface, effect_group);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateRectangleClip(IDCompositionDesktopDevice *iface,
++        IDCompositionRectangleClip **clip)
++{
++    FIXME("iface %p, clip %p stub!\n", iface, clip);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateAnimation(IDCompositionDesktopDevice *iface,
++        IDCompositionAnimation **animation)
++{
++    FIXME("iface %p, animation %p stub!\n", iface, animation);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateTargetForHwnd(IDCompositionDesktopDevice *iface,
++        HWND hwnd, BOOL topmost, IDCompositionTarget **target)
++{
++    struct composition_device *device = impl_from_IDCompositionDesktopDevice(iface);
++
++    TRACE("iface %p, hwnd %p, topmost %d, target %p\n", iface, hwnd, topmost, target);
++
++    return IDCompositionDevice_CreateTargetForHwnd(&device->IDCompositionDevice_iface, hwnd,
++            topmost, target);
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateSurfaceFromHandle(IDCompositionDesktopDevice *iface,
++        HANDLE handle, IUnknown **surface)
++{
++    FIXME("iface %p, handle %p, surface %p stub!\n", iface, handle, surface);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE desktop_device_CreateSurfaceFromHwnd(IDCompositionDesktopDevice *iface,
++        HWND hwnd, IUnknown **surface)
++{
++    FIXME("iface %p, hwnd %p, surface %p stub!\n", iface, hwnd, surface);
++    return E_NOTIMPL;
++}
++
++static const struct IDCompositionDesktopDeviceVtbl desktop_device_vtbl =
++{
++    /* IUnknown methods */
++    desktop_device_QueryInterface,
++    desktop_device_AddRef,
++    desktop_device_Release,
++    /* IDCompositionDevice2 methods */
++    desktop_device_Commit,
++    desktop_device_WaitForCommitCompletion,
++    desktop_device_GetFrameStatistics,
++    desktop_device_CreateVisual,
++    desktop_device_CreateSurfaceFactory,
++    desktop_device_CreateSurface,
++    desktop_device_CreateVirtualSurface,
++    desktop_device_CreateTranslateTransform,
++    desktop_device_CreateScaleTransform,
++    desktop_device_CreateRotateTransform,
++    desktop_device_CreateSkewTransform,
++    desktop_device_CreateMatrixTransform,
++    desktop_device_CreateTransformGroup,
++    desktop_device_CreateTranslateTransform3D,
++    desktop_device_CreateScaleTransform3D,
++    desktop_device_CreateRotateTransform3D,
++    desktop_device_CreateMatrixTransform3D,
++    desktop_device_CreateTransform3DGroup,
++    desktop_device_CreateEffectGroup,
++    desktop_device_CreateRectangleClip,
++    desktop_device_CreateAnimation,
++    /* IDCompositionDesktopDevice methods */
++    desktop_device_CreateTargetForHwnd,
++    desktop_device_CreateSurfaceFromHandle,
++    desktop_device_CreateSurfaceFromHwnd,
++};
++
++static HRESULT create_device(int version, REFIID iid, void **out)
++{
++    struct composition_device *device;
++    HRESULT hr;
++
++    if (!out)
++        return E_INVALIDARG;
++
++    device = calloc(1, sizeof(*device));
++    if (!device)
++        return E_OUTOFMEMORY;
++
++    InitializeCriticalSection(&device->cs);
++    list_init(&device->targets);
++    device->IDCompositionDevice_iface.lpVtbl = &device_vtbl;
++    device->IDCompositionDesktopDevice_iface.lpVtbl = &desktop_device_vtbl;
++    device->version = version;
++    device->ref = 1;
++    hr = IDCompositionDevice_QueryInterface(&device->IDCompositionDevice_iface, iid, out);
++    IDCompositionDevice_Release(&device->IDCompositionDevice_iface);
++    return hr;
++}
++
+ HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice *dxgi_device, REFIID iid, void **device)
+ {
+-    FIXME("%p, %s, %p.\n", dxgi_device, debugstr_guid(iid), device);
+-
+-    return E_NOTIMPL;
++    TRACE("%p, %s, %p\n", dxgi_device, debugstr_guid(iid), device);
++
++    if (!IsEqualIID(iid, &IID_IDCompositionDevice))
++        return E_NOINTERFACE;
++
++    return create_device(1, iid, device);
+ }
+ 
+ HRESULT WINAPI DCompositionCreateDevice2(IUnknown *rendering_device, REFIID iid, void **device)
+ {
++    TRACE("%p, %s, %p\n", rendering_device, debugstr_guid(iid), device);
++
++    if (!IsEqualIID(iid, &IID_IDCompositionDevice)
++            && !IsEqualIID(iid, &IID_IDCompositionDesktopDevice))
++        return E_NOINTERFACE;
++
++    return create_device(2, iid, device);
++}
++
++HRESULT WINAPI DCompositionCreateDevice3(IUnknown *rendering_device, REFIID iid, void **device)
++{
+     FIXME("%p, %s, %p.\n", rendering_device, debugstr_guid(iid), device);
+ 
+-    /* Try to workaround Chromium race fixed by Chromium commit 1c13c9105b40e83f87ebcad104fab57fcef43eb9. */
+-    Sleep(50);
+-
+-    return E_NOTIMPL;
+-}
+-
+-HRESULT WINAPI DCompositionCreateDevice3(IUnknown *rendering_device, REFIID iid, void **device)
+-{
+-    FIXME("%p, %s, %p.\n", rendering_device, debugstr_guid(iid), device);
+-
+-    return E_NOTIMPL;
+-}
++    return E_NOTIMPL;
++}
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/dcomp/dcomp_private.h
+@@ -0,0 +1,83 @@
++/*
++ * Copyright 2023 Zhiyi Zhang for CodeWeavers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#ifndef __WINE_DCOMP_PRIVATE_H
++#define __WINE_DCOMP_PRIVATE_H
++
++#include "dcomp.h"
++#include "d2d1_1.h"
++#include "wine/list.h"
++
++struct composition_device
++{
++    IDCompositionDevice IDCompositionDevice_iface;
++    IDCompositionDesktopDevice IDCompositionDesktopDevice_iface;
++    CRITICAL_SECTION cs;
++    struct list targets;
++    int version;
++    LONG ref;
++};
++
++struct composition_target
++{
++    IDCompositionTarget IDCompositionTarget_iface;
++    IDCompositionDevice *device;
++    IDCompositionVisual *root;
++    BOOL topmost;
++    HWND hwnd;
++    struct list entry;
++    LONG ref;
++};
++
++struct composition_visual
++{
++    IDCompositionVisual2 IDCompositionVisual2_iface;
++    IUnknown *content;
++    BOOL is_root;
++    int version;
++    LONG ref;
++};
++
++static inline struct composition_device *impl_from_IDCompositionDevice(IDCompositionDevice *iface)
++{
++    return CONTAINING_RECORD(iface, struct composition_device, IDCompositionDevice_iface);
++}
++
++static inline struct composition_device *impl_from_IDCompositionDesktopDevice(IDCompositionDesktopDevice *iface)
++{
++    return CONTAINING_RECORD(iface, struct composition_device, IDCompositionDesktopDevice_iface);
++}
++
++static inline struct composition_target *impl_from_IDCompositionTarget(IDCompositionTarget *iface)
++{
++    return CONTAINING_RECORD(iface, struct composition_target, IDCompositionTarget_iface);
++}
++
++static inline struct composition_visual *impl_from_IDCompositionVisual(IDCompositionVisual *iface)
++{
++    return CONTAINING_RECORD(iface, struct composition_visual, IDCompositionVisual2_iface);
++}
++
++static inline struct composition_visual *impl_from_IDCompositionVisual2(IDCompositionVisual2 *iface)
++{
++    return CONTAINING_RECORD(iface, struct composition_visual, IDCompositionVisual2_iface);
++}
++
++HRESULT create_target(struct composition_device *device, HWND hwnd, BOOL topmost, IDCompositionTarget **target);
++HRESULT create_visual(int version, REFIID iid, void **visual);
++
++#endif /* __WINE_DCOMP_PRIVATE_H */
+diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/dcomp/target.c
+@@ -0,0 +1,164 @@
++/*
++ * Copyright 2023 Zhiyi Zhang for CodeWeavers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "dcomp_private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
++
++static const WCHAR *wine_window_topmost_composed = L"wine_window_topmost_composed";
++static const WCHAR *wine_window_non_topmost_composed = L"wine_window_non_topmost_composed";
++
++static HRESULT STDMETHODCALLTYPE target_QueryInterface(IDCompositionTarget *iface, REFIID iid, void **out)
++{
++    TRACE("iface %p, iid %s, out %p!\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown)
++            || IsEqualGUID(iid, &IID_IDCompositionTarget))
++    {
++        IUnknown_AddRef(iface);
++        *out = iface;
++        return S_OK;
++    }
++
++    FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE target_AddRef(IDCompositionTarget *iface)
++{
++    struct composition_target *target = impl_from_IDCompositionTarget(iface);
++    ULONG ref = InterlockedIncrement(&target->ref);
++
++    TRACE("iface %p, ref %lu.\n", iface, ref);
++    return ref;
++}
++
++static ULONG STDMETHODCALLTYPE target_Release(IDCompositionTarget *iface)
++{
++    struct composition_target *target = impl_from_IDCompositionTarget(iface);
++    ULONG ref = InterlockedDecrement(&target->ref);
++    struct composition_visual *root_visual;
++    const WCHAR *prop;
++
++    TRACE("iface %p, ref %lu.\n", iface, ref);
++
++    if (!ref)
++    {
++        struct composition_device *device = impl_from_IDCompositionDevice(target->device);
++
++        prop = target->topmost ? wine_window_topmost_composed : wine_window_non_topmost_composed;
++        RemovePropW(target->hwnd, prop);
++
++        EnterCriticalSection(&device->cs);
++        list_remove(&target->entry);
++        LeaveCriticalSection(&device->cs);
++        IDCompositionDevice_Release(target->device);
++        if (target->root)
++        {
++            root_visual = impl_from_IDCompositionVisual(target->root);
++            root_visual->is_root = FALSE;
++            IDCompositionVisual_Release(target->root);
++        }
++        free(target);
++    }
++
++    return ref;
++}
++
++static HRESULT STDMETHODCALLTYPE target_SetRoot(IDCompositionTarget *iface,
++        IDCompositionVisual *visual)
++{
++    struct composition_target *target = impl_from_IDCompositionTarget(iface);
++    struct composition_visual *composition_visual;
++
++    TRACE("iface %p, visual %p\n", iface, visual);
++
++    if (visual)
++    {
++        composition_visual = impl_from_IDCompositionVisual(visual);
++        if (composition_visual->is_root)
++            return E_INVALIDARG;
++
++        composition_visual->is_root = TRUE;
++        IDCompositionVisual_AddRef(visual);
++    }
++
++    if (target->root)
++    {
++        composition_visual = impl_from_IDCompositionVisual(target->root);
++        composition_visual->is_root = FALSE;
++        IDCompositionVisual_Release(target->root);
++    }
++    target->root = visual;
++    return S_OK;
++}
++
++static const struct IDCompositionTargetVtbl target_vtbl =
++{
++    /* IUnknown methods */
++    target_QueryInterface,
++    target_AddRef,
++    target_Release,
++    /* IDCompositionTarget methods */
++    target_SetRoot,
++};
++
++HRESULT create_target(struct composition_device *device, HWND hwnd, BOOL topmost,
++        IDCompositionTarget **new_target)
++{
++    struct composition_target *target;
++    const WCHAR *prop;
++    DWORD pid = 0;
++
++    if (!hwnd || hwnd == GetDesktopWindow() || !new_target)
++        return E_INVALIDARG;
++
++    GetWindowThreadProcessId(hwnd, &pid);
++    if (pid != GetCurrentProcessId())
++        return E_ACCESSDENIED;
++
++    if ((topmost && GetPropW(hwnd, wine_window_topmost_composed))
++            || (!topmost && GetPropW(hwnd, wine_window_non_topmost_composed)))
++        return DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED;
++
++    target = calloc(1, sizeof(*target));
++    if (!target)
++        return E_OUTOFMEMORY;
++
++    IDCompositionDevice_AddRef(&device->IDCompositionDevice_iface);
++    EnterCriticalSection(&device->cs);
++    list_add_tail(&device->targets, &target->entry);
++    LeaveCriticalSection(&device->cs);
++    target->IDCompositionTarget_iface.lpVtbl = &target_vtbl;
++    target->ref = 1;
++    target->hwnd = hwnd;
++    target->topmost = topmost;
++    target->device = &device->IDCompositionDevice_iface;
++    *new_target = &target->IDCompositionTarget_iface;
++
++    prop = target->topmost ? wine_window_topmost_composed : wine_window_non_topmost_composed;
++    SetPropW(target->hwnd, prop, (HANDLE)1);
++    return S_OK;
++}
+diff --git a/dlls/dcomp/visual.c b/dlls/dcomp/visual.c
+new file mode 100644
+--- /dev/null
++++ b/dlls/dcomp/visual.c
+@@ -0,0 +1,267 @@
++/*
++ * Copyright 2023 Zhiyi Zhang for CodeWeavers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <stdarg.h>
++
++#define COBJMACROS
++#include "windef.h"
++#include "winbase.h"
++#include "dcomp_private.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
++
++static HRESULT STDMETHODCALLTYPE visual_QueryInterface(IDCompositionVisual2 *iface, REFIID iid,
++        void **out)
++{
++    struct composition_visual *visual = impl_from_IDCompositionVisual2(iface);
++
++    TRACE("iface %p, iid %s, out %p stub!\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown)
++            || IsEqualGUID(iid, &IID_IDCompositionVisual)
++            || (visual->version >= 2 && IsEqualGUID(iid, &IID_IDCompositionVisual2)))
++    {
++        IUnknown_AddRef(&visual->IDCompositionVisual2_iface);
++        *out = &visual->IDCompositionVisual2_iface;
++        return S_OK;
++    }
++
++    FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG STDMETHODCALLTYPE visual_AddRef(IDCompositionVisual2 *iface)
++{
++    struct composition_visual *visual = impl_from_IDCompositionVisual2(iface);
++    ULONG ref = InterlockedIncrement(&visual->ref);
++
++    TRACE("iface %p, ref %lu.\n", iface, ref);
++    return ref;
++}
++
++static ULONG STDMETHODCALLTYPE visual_Release(IDCompositionVisual2 *iface)
++{
++    struct composition_visual *visual = impl_from_IDCompositionVisual2(iface);
++    ULONG ref = InterlockedDecrement(&visual->ref);
++
++    TRACE("iface %p, ref %lu.\n", iface, ref);
++
++    if (!ref)
++    {
++        if (visual->content)
++            IUnknown_Release(visual->content);
++        free(visual);
++    }
++
++    return ref;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetOffsetXAnimation(IDCompositionVisual2 *iface,
++        IDCompositionAnimation *animation)
++{
++    FIXME("iface %p, animation %p stub!\n", iface, animation);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetOffsetX(IDCompositionVisual2 *iface, float offset_x)
++{
++    FIXME("iface %p, offset_x %f stub!\n", iface, offset_x);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetOffsetYAnimation(IDCompositionVisual2 *iface,
++        IDCompositionAnimation *animation)
++{
++    FIXME("iface %p, animation %p stub!\n", iface, animation);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetOffsetY(IDCompositionVisual2 *iface, float offset_y)
++{
++    FIXME("iface %p, offset_y %f stub!\n", iface, offset_y);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetTransformObject(IDCompositionVisual2 *iface,
++        IDCompositionTransform *transform)
++{
++    FIXME("iface %p, transform %p stub!\n", iface, transform);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetTransform(IDCompositionVisual2 *iface,
++        const D2D_MATRIX_3X2_F *matrix)
++{
++    FIXME("iface %p, matrix %p stub!\n", iface, matrix);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetTransformParent(IDCompositionVisual2 *iface,
++        IDCompositionVisual *visual)
++{
++    FIXME("iface %p, visual %p stub!\n", iface, visual);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetEffect(IDCompositionVisual2 *iface,
++        IDCompositionEffect *effect)
++{
++    FIXME("iface %p, effect %p stub!\n", iface, effect);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetBitmapInterpolationMode(IDCompositionVisual2 *iface,
++        enum DCOMPOSITION_BITMAP_INTERPOLATION_MODE interpolation_mode)
++{
++    FIXME("iface %p, interpolation_mode %d stub!\n", iface, interpolation_mode);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetBorderMode(IDCompositionVisual2 *iface,
++        enum DCOMPOSITION_BORDER_MODE border_mode)
++{
++    FIXME("iface %p, border_mode %d stub!\n", iface, border_mode);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetClipObject(IDCompositionVisual2 *iface,
++        IDCompositionClip *clip)
++{
++    FIXME("iface %p, clip %p stub!\n", iface, clip);
++    return E_NOTIMPL;
++}
++
++/* C++ method: SetClip(THIS_ const D2D_RECT_F &rect).  Use pointer instead of reference */
++static HRESULT STDMETHODCALLTYPE visual_SetClip(IDCompositionVisual2 *iface, const D2D_RECT_F *rect)
++{
++    FIXME("iface %p, rect %p stub!\n", iface, rect);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetContent(IDCompositionVisual2 *iface, IUnknown *content)
++{
++    struct composition_visual *visual = impl_from_IDCompositionVisual2(iface);
++    IDXGISwapChain1 *dxgi_swapchain = NULL;
++
++    TRACE("iface %p, content %p.\n", iface, content);
++
++    if (content && FAILED(IUnknown_QueryInterface(content, &IID_IDXGISwapChain1,
++            (void **)&dxgi_swapchain)))
++    {
++        FIXME("Only IDXGISwapChain1 is supported currently.\n");
++        return E_INVALIDARG;
++    }
++
++    if (visual->content)
++        IUnknown_Release(visual->content);
++    visual->content = (IUnknown *)dxgi_swapchain;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_AddVisual(IDCompositionVisual2 *iface,
++        IDCompositionVisual *visual, BOOL insert_above, IDCompositionVisual *reference_visual)
++{
++    FIXME("iface %p, visual %p, insert_above %d, reference_visual %p, stub!\n", iface, visual,
++            insert_above, reference_visual);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_RemoveVisual(IDCompositionVisual2 *iface,
++        IDCompositionVisual *visual)
++{
++    FIXME("iface %p, visual %p stub!\n", iface, visual);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_RemoveAllVisuals(IDCompositionVisual2 *iface)
++{
++    FIXME("iface %p stub!\n", iface);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetCompositeMode(IDCompositionVisual2 *iface,
++        enum DCOMPOSITION_COMPOSITE_MODE composite_mode)
++{
++    FIXME("iface %p, composite_mode %d stub!\n", iface, composite_mode);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetOpacityMode(IDCompositionVisual2 *iface,
++        enum DCOMPOSITION_OPACITY_MODE opacity_mode)
++{
++    FIXME("iface %p, opacity_mode %d stub!\n", iface, opacity_mode);
++    return E_NOTIMPL;
++}
++
++static HRESULT STDMETHODCALLTYPE visual_SetBackFaceVisibility(IDCompositionVisual2 *iface,
++        enum DCOMPOSITION_BACKFACE_VISIBILITY visibility)
++{
++    FIXME("iface %p, visibility %d stub!\n", iface, visibility);
++    return E_NOTIMPL;
++}
++
++static const struct IDCompositionVisual2Vtbl visual2_vtbl =
++{
++    /* IUnknown methods */
++    visual_QueryInterface,
++    visual_AddRef,
++    visual_Release,
++    /* IDCompositionVisual methods */
++    visual_SetOffsetXAnimation,
++    visual_SetOffsetX,
++    visual_SetOffsetYAnimation,
++    visual_SetOffsetY,
++    visual_SetTransformObject,
++    visual_SetTransform,
++    visual_SetTransformParent,
++    visual_SetEffect,
++    visual_SetBitmapInterpolationMode,
++    visual_SetBorderMode,
++    visual_SetClipObject,
++    visual_SetClip,
++    visual_SetContent,
++    visual_AddVisual,
++    visual_RemoveVisual,
++    visual_RemoveAllVisuals,
++    visual_SetCompositeMode,
++    /* IDCompositionVisual2 methods */
++    visual_SetOpacityMode,
++    visual_SetBackFaceVisibility,
++};
++
++HRESULT create_visual(int version, REFIID iid, void **new_visual)
++{
++    struct composition_visual *visual;
++    HRESULT hr;
++
++    if (!new_visual)
++        return E_INVALIDARG;
++
++    visual = calloc(1, sizeof(*visual));
++    if (!visual)
++        return E_OUTOFMEMORY;
++
++    visual->IDCompositionVisual2_iface.lpVtbl = &visual2_vtbl;
++    visual->version = version;
++    visual->ref = 1;
++    hr = IUnknown_QueryInterface(&visual->IDCompositionVisual2_iface, iid, new_visual);
++    IUnknown_Release(&visual->IDCompositionVisual2_iface);
++    return hr;
++}

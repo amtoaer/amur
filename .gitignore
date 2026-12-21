@@ -1,0 +1,14 @@
+/*/src/
+/*/pkg/
+/*/*.log
+/*/*.log.[0-9]*
+
+/*/*.part
+/*/*.tar.gz
+/*/*.tar.xz
+/*/*.tar.bz2
+/*/*.tar.zst
+/*/*.zip
+
+*.pkg.tar*
+*.src.tar*

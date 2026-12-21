@@ -1,0 +1,57 @@
+pkgbase = niri-elite-amtoaer-v3
+	pkgdesc = [x86-64-v3] Niri Elite with click-through for windows with shaped input regions
+	pkgver = 26.04.elite.1
+	pkgrel = 1
+	url = https://github.com/MEKCCK/niri-elite
+	arch = x86_64
+	license = GPL-3.0-or-later
+	makedepends = clang
+	makedepends = git
+	makedepends = pkgconf
+	makedepends = rust
+	depends = cairo
+	depends = glib2
+	depends = glibc
+	depends = libgcc
+	depends = libdisplay-info>=0.4
+	depends = libdisplay-info.so
+	depends = libinput
+	depends = libpipewire
+	depends = libxkbcommon
+	depends = mesa
+	depends = pango
+	depends = pixman
+	depends = seatd
+	depends = systemd-libs
+	optdepends = xwayland-satellite: run X11 applications
+	optdepends = xdg-desktop-portal: portal broker for screen capture
+	optdepends = xdg-desktop-portal-gtk: file chooser and other portals
+	optdepends = oo7-portal: Secret portal
+	optdepends = kitty: default terminal
+	optdepends = fuzzel: application launcher
+	optdepends = mako: notifications
+	optdepends = swaybg: wallpaper
+	optdepends = swaylock: screen locker
+	optdepends = polkit-gnome: authentication agent
+	provides = niri=26.04.elite.1
+	provides = niri-elite=26.04.elite.1
+	provides = wayland-compositor
+	conflicts = niri
+	conflicts = niri-git
+	conflicts = niri-elite
+	conflicts = niri-elite-bin
+	conflicts = niri-elite-git
+	options = !lto
+	options = !strip
+	source = niri-elite-26.04-elite.1.tar.gz::https://codeload.github.com/MEKCCK/niri-elite/tar.gz/refs/tags/v26.04-elite.1
+	source = libdisplay-info-rs-a2890463af474e4ec3f0037d54d53caba2b9f38b.tar.gz::https://codeload.github.com/PolyMeilex/libdisplay-info-rs/tar.gz/a2890463af474e4ec3f0037d54d53caba2b9f38b
+	source = 0001-libdisplay-info-0.4.patch
+	source = 0002-libdisplay-info-cta-vic.patch
+	source = 0003-respect-input-region.patch
+	sha256sums = 52a10f409aed01844a0bcfef5338f1afbf07aaa07181062be17685bd1dd47e24
+	sha256sums = 308c3220637cf3814abd3864d402a4d2be1b4c75230af3d4193f8b6bc0c1175d
+	sha256sums = 060a3b3b37fc9233bc1ad28daccb679ea0e9a6234aeecb85a8ee120011933577
+	sha256sums = 01ec03c9d8e4806913e743fdc4c5011b378fa799fe212b3f797d1e50f76bec85
+	sha256sums = 4b90adbfaad2e1bfe9b9348bd770d1d34727db5db25db478aa017cdca2ee2fcb
+
+pkgname = niri-elite-amtoaer-v3

@@ -1,0 +1,21 @@
+Subject: [PATCH] cta: unwrap the video identification code for Svr
+libdisplay-info 0.4 wraps di_cta_svr.vic in di_cta_vic. Elite enables
+the wrapper's v0_2 API for HDR and colorimetry. Its FFIFrom for Svr
+uses Into<u8>, so provide the conversion in the sys crate's v0_4 module.
+
+diff --git a/libdisplay-info-sys/src/auto.rs b/libdisplay-info-sys/src/auto.rs
+--- a/libdisplay-info-sys/src/auto.rs
++++ b/libdisplay-info-sys/src/auto.rs
+@@ -278,6 +278,12 @@
+         // - VIC codes are now wrapped in a struct di_cta_vic instead of plain uint8_t
+         //   in di_cta_svd.vic, di_cta_vendor_hdmi_block.vics and di_cta_svr.vic
+ 
++        impl From<di_cta_vic> for u8 {
++            fn from(vic: di_cta_vic) -> Self {
++                vic.code
++            }
++        }
++
+         pub type di_cta_video_format = di_cta_vic_video_format;
+         pub type di_cta_hdmi_video_format = di_hdmi_vic_video_format;
+         pub type di_cta_video_format_sync_polarity = di_cta_vic_video_format_sync_polarity;

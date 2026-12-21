@@ -1,0 +1,559 @@
+Subject: [PATCH] DXVK: restore the GE-Proton11-19 patch set before building DXGI
+From GloriousEggroll/proton-ge-custom, GE-Proton11-19, patches/protonprep-valve-staging.sh
+https://github.com/GloriousEggroll/proton-ge-custom/tree/GE-Proton11-19/patches/dxvk
+Consolidated in upstream order against DXVK 167f9de161a4f1b71a5e53f6202ac3d241952ae1.
+layered-overlay-dxvk.patch
+dxvk-preserve-swapchain-on-acquire-backpressure.patch
+dxgi-defer-initial-fullscreen-for-probe-swapchains.patch
+dxgi-follow-d3d12-fullscreen-client-resizes.patch
+dxgi-keep-fullscreen-on-focus-loss.patch
+black-desert-keep-fullscreen-on-focus-loss.patch
+assassins-creed-keep-fullscreen-on-focus-loss.patch
+dxgi-respect-output-hdr-state.patch
+dxgi-auto-detect-hdr.patch
+starcraft2-disable-constant-buffer-streaming-on-navi10.patch
+
+diff --git a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -1,3 +1,6 @@
++#include <cctype>
++
++#include "../util/util_env.h"
+ #include "../util/util_math.h"
+ 
+ #include "d3d9_options.h"
+@@ -67,6 +70,23 @@
+     this->adapterGroups                 = config.getOption<bool>        ("d3d9.adapterGroups",                 true);
+     this->cachedWriteOnlyBuffers        = config.getOption<bool>        ("d3d9.cachedWriteOnlyBuffers",        false);
+     this->deviceLocalConstantBuffers    = config.getOption<Tristate>    ("d3d9.deviceLocalConstantBuffers",    Tristate::Auto);
++
++    /* StarCraft II hangs the GPU with constant buffer streaming on an RX 5700 XT
++     * (Navi 10, GE #790), but disabling it freezes the game in coop on an
++     * RX 7900 GRE (GE #845), so only disable it on Navi 10. Setting
++     * d3d9.deviceLocalConstantBuffers to True or False still wins. */
++    if (this->deviceLocalConstantBuffers == Tristate::Auto && adapter != nullptr) {
++      std::string exe = env::getExeName();
++      const auto info = adapter->info();
++
++      for (auto& c : exe)
++        c = std::tolower(static_cast<unsigned char>(c));
++
++      if ((exe == "sc2.exe" || exe == "sc2_x64.exe")
++       && info.vendorId == 0x1002 && info.deviceId >= 0x7310 && info.deviceId <= 0x731f)
++        this->deviceLocalConstantBuffers = Tristate::False;
++    }
++
+     this->allowDirectBufferMapping      = config.getOption<bool>        ("d3d9.allowDirectBufferMapping",      true);
+     this->forceDrawTimeBufferUpload     = config.getOption<bool>        ("d3d9.forceDrawTimeBufferUpload",     false);
+     this->ignoreDefaultBufferLockRange  = config.getOption<bool>        ("d3d9.ignoreDefaultBufferLockRange",  false);
+diff --git a/src/dxgi/dxgi_options.cpp b/src/dxgi/dxgi_options.cpp
+--- a/src/dxgi/dxgi_options.cpp
++++ b/src/dxgi/dxgi_options.cpp
+@@ -219,6 +219,8 @@
+ 
+     // We don't support dcomp swapchains and some games may rely on them failing on creation
+     this->enableDummyCompositionSwapchain = config.getOption<bool>("dxgi.enableDummyCompositionSwapchain", false);
++    this->deferInitialFullscreen = config.getOption<bool>("dxgi.deferInitialFullscreen", false);
++    this->keepFullscreenOnFocusLoss = config.getOption<bool>("dxgi.keepFullscreenOnFocusLoss", false);
+ 
+     // Expose Nvidia GPUs properly if NvAPI is enabled in environment
+     this->hideNvidiaGpu = !isNvapiEnabled();
+@@ -235,7 +237,14 @@
+     this->hideAmdGpu = config.getOption<Tristate>("dxgi.hideAmdGpu", Tristate::Auto) == Tristate::True;
+     this->hideIntelGpu = config.getOption<Tristate>("dxgi.hideIntelGpu", Tristate::Auto) == Tristate::True;
+ 
+-    this->enableHDR = config.getOption<bool>("dxgi.enableHDR", env::getEnvVar("DXVK_HDR") == "1");
++    const std::string hdr = env::getEnvVar("DXVK_HDR");
++    bool enableHdrDefault = hdr == "1";
++#ifdef _WIN32
++    // Wine reports the active output state; HDR10 also needs surface support.
++    enableHdrDefault |= hdr.empty();
++#endif
++    this->enableHDR = config.getOption<bool>("dxgi.enableHDR", enableHdrDefault)
++                  && env::getEnvVar("DXVK_NO_HDR") != "1";
+ 
+     bool enableUe4Workarounds = config.getOption<bool>("dxgi.enableUe4Workarounds", false);
+ 
+diff --git a/src/dxgi/dxgi_options.h b/src/dxgi/dxgi_options.h
+--- a/src/dxgi/dxgi_options.h
++++ b/src/dxgi/dxgi_options.h
+@@ -60,6 +60,12 @@
+     /// Enable support for dummy composition swapchains
+     bool enableDummyCompositionSwapchain;
+ 
++    /// Delay an initial fullscreen request until the first real present.
++    bool deferInitialFullscreen;
++
++    /// Keep a non-minimized fullscreen swapchain on foreground focus loss.
++    bool keepFullscreenOnFocusLoss;
++
+     /// Limit frame rate
+     int32_t maxFrameRate;
+ 
+diff --git a/src/dxgi/dxgi_output.cpp b/src/dxgi/dxgi_output.cpp
+--- a/src/dxgi/dxgi_output.cpp
++++ b/src/dxgi/dxgi_output.cpp
+@@ -236,16 +236,11 @@
+     pDesc->Rotation              = DXGI_MODE_ROTATION_UNSPECIFIED;
+     pDesc->Monitor               = m_monitor;
+     pDesc->BitsPerColor          = 10;
+-    // This should only return DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+-    // (HDR) if the user has the HDR setting enabled in Windows.
+-    // Games can still punt into HDR mode by using CheckColorSpaceSupport
+-    // and SetColorSpace1.
+-    //
+-    // We have no way of checking the actual Windows colorspace as the
+-    // only public method for this *is* DXGI which we are re-implementing.
+-    // So we just pick our color space based on the DXVK_HDR env var
+-    // and the punting from SetColorSpace1.
++    // DXVK_HDR permits HDR but must not override the output's SDR state.
++    // This also supplies the HDR capability reported through DXVK-NVAPI.
+     pDesc->ColorSpace            = m_monitorInfo->CurrentColorSpace();
++    if (pDesc->ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 && !wsi::isHdrEnabled(m_monitor))
++      pDesc->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+     pDesc->RedPrimary[0]         = m_metadata.redPrimary[0];
+     pDesc->RedPrimary[1]         = m_metadata.redPrimary[1];
+     pDesc->GreenPrimary[0]       = m_metadata.greenPrimary[0];
+diff --git a/src/dxgi/dxgi_swapchain.cpp b/src/dxgi/dxgi_swapchain.cpp
+--- a/src/dxgi/dxgi_swapchain.cpp
++++ b/src/dxgi/dxgi_swapchain.cpp
+@@ -40,6 +40,12 @@
+     m_factory->QueryInterface(__uuidof(IDXGIVkMonitorInfo), reinterpret_cast<void**>(&m_monitorInfo));
+     
+     // Apply initial window mode and fullscreen state
++    if (!m_descFs.Windowed && m_factory->GetOptions()->deferInitialFullscreen) {
++      // Temporary API probes must not change another renderer's window or display mode.
++      m_deferredFullscreen = true;
++      m_descFs.Windowed = TRUE;
++    }
++
+     if (!m_descFs.Windowed && FAILED(EnterFullscreenMode(nullptr)))
+     {
+       Logger::warn("DXGI: EnterFullscreenMode failed. Creating a windowed swapchain instead.");
+@@ -266,7 +272,8 @@
+           IDXGIOutput** ppTarget) {
+     HRESULT hr = S_OK;
+ 
+-    if (!m_is_d3d12 && !m_descFs.Windowed && wsi::isOccluded(m_window))
++    if (!m_is_d3d12 && !m_descFs.Windowed && wsi::isOccluded(m_window)
++     && (!m_factory->GetOptions()->keepFullscreenOnFocusLoss || wsi::isMinimized(m_window)))
+       SetFullscreenState(FALSE, nullptr);
+     if (pFullscreen != nullptr)
+       *pFullscreen = !m_descFs.Windowed;
+@@ -350,9 +357,24 @@
+ 
+     if ((m_desc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD || m_desc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL) && wsi::isMinimized(m_window))
+       return DXGI_STATUS_OCCLUDED;
+-    bool occluded = !m_descFs.Windowed && wsi::isOccluded(m_window) && !wsi::isMinimized(m_window);
++
++    if (m_factory->GetOptions()->deferInitialFullscreen && !(PresentFlags & DXGI_PRESENT_TEST)) {
++      std::lock_guard<dxvk::recursive_mutex> lock(m_lockWindow);
++      if (m_deferredFullscreen) {
++        m_deferredFullscreen = false;
++        if (FAILED(EnterFullscreenMode(nullptr))) {
++          Logger::warn("DXGI: Deferred fullscreen transition failed. Keeping a windowed swapchain.");
++          m_descFs.Windowed = TRUE;
++        }
++      }
++    }
+ 
+     auto options = m_factory->GetOptions();
++
++    // Wine can keep presenting fullscreen without owning keyboard focus.
++    // Do not report focus-only occlusion when preserving that presentation.
++    bool focusLost = !m_descFs.Windowed && wsi::isOccluded(m_window) && !wsi::isMinimized(m_window);
++    bool occluded = focusLost && !options->keepFullscreenOnFocusLoss;
+ 
+     if (options->syncInterval >= 0)
+       SyncInterval = options->syncInterval;
+@@ -364,6 +386,9 @@
+ 
+     std::lock_guard<dxvk::recursive_mutex> lockWin(m_lockWindow);
+     HRESULT hr = S_OK;
++
++    if (!(PresentFlags & DXGI_PRESENT_TEST) && !focusLost && !wsi::isMinimized(m_window))
++      UpdateFullscreenResolution();
+ 
+     if (wsi::isWindow(m_window) || !m_window) {
+       std::lock_guard<dxvk::mutex> lockBuf(m_lockBuffer);
+@@ -433,6 +458,7 @@
+       return DXGI_ERROR_INVALID_CALL;
+     
+     std::lock_guard<dxvk::mutex> lock(m_lockBuffer);
++    VkExtent2D oldSize = { m_desc.Width, m_desc.Height };
+     m_desc.Width  = Width;
+     m_desc.Height = Height;
+     m_desc.Flags  = SwapChainFlags;
+@@ -453,6 +479,10 @@
+ 
+     if (FAILED(hr))
+       return hr;
++
++    if (m_is_d3d12 && !m_fullscreenResizeFrom.width
++     && (oldSize.width != m_desc.Width || oldSize.height != m_desc.Height))
++      m_fullscreenResizeFrom = oldSize;
+ 
+     UpdateSourceSize(m_desc.Width, m_desc.Height);
+     UpdateColorSpace(m_desc.Format, m_colorSpace);
+@@ -526,6 +556,9 @@
+     if (!Fullscreen && pTarget)
+       return DXGI_ERROR_INVALID_CALL;
+ 
++    // Explicit application requests replace the deferred startup request.
++    m_deferredFullscreen = false;
++
+     Com<IDXGIOutput1> target;
+ 
+     if (pTarget) {
+@@ -901,6 +934,63 @@
+   }
+   
+   
++  void DxgiSwapChain::UpdateFullscreenResolution() {
++    if (!m_is_d3d12 || m_ModeChangeInProgress)
++      return;
++
++    DXGI_SWAP_CHAIN_DESC1 desc;
++    VkExtent2D oldSize;
++
++    {
++      std::lock_guard<dxvk::mutex> lock(m_lockBuffer);
++      oldSize = m_fullscreenResizeFrom;
++      m_fullscreenResizeFrom = {};
++      desc = m_desc;
++    }
++
++    if (!oldSize.width || !oldSize.height || m_descFs.Windowed
++     || !(desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH))
++      return;
++
++    // A buffer-only resize is not a display-mode change. Only follow an app
++    // that also resized its fullscreen client from the old mode to the new one.
++    uint32_t width = 0, height = 0;
++    RECT bounds = {};
++    wsi::getWindowSize(m_window, &width, &height);
++    if (!wsi::getDesktopCoordinates(m_monitor, &bounds)
++     || width != desc.Width || height != desc.Height
++     || oldSize.width != uint32_t(bounds.right - bounds.left)
++     || oldSize.height != uint32_t(bounds.bottom - bounds.top)
++     || (width == oldSize.width && height == oldSize.height))
++      return;
++
++    Com<IDXGIOutput1> output;
++    if (FAILED(GetOutputFromMonitor(m_monitor, &output)))
++      return;
++
++    DXGI_MODE_DESC1 mode = {};
++    mode.Width = width;
++    mode.Height = height;
++    mode.RefreshRate = m_descFs.RefreshRate;
++    mode.Format = desc.Format;
++
++    DXGI_MODE_DESC1 selected = {};
++    if (FAILED(output->FindClosestMatchingMode1(&mode, &selected, nullptr))
++     || selected.Width != width || selected.Height != height)
++      return;
++
++    // This can deliver WM_SIZE and re-enter ResizeBuffers. The caller holds
++    // m_lockWindow, but m_lockBuffer must not be held across the mode change.
++    scoped_bool in_progress(m_ModeChangeInProgress);
++    if (FAILED(ChangeDisplayMode(output.ptr(), &mode))) {
++      Logger::warn("DXGI: Failed to update fullscreen resolution after client resize");
++      return;
++    }
++
++    wsi::updateFullscreenWindow(m_monitor, m_window, false);
++  }
++
++
+   HRESULT DxgiSwapChain::RestoreDisplayMode(HMONITOR hMonitor) {
+     if (!hMonitor)
+       return DXGI_ERROR_INVALID_CALL;
+@@ -1018,9 +1108,11 @@
+     if (ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+       return true;
+ 
+-    // Only expose HDR10 color space if HDR option is enabled
++    // HDR10 requires both the opt-in and an HDR-enabled output.
+     if (ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+-      return m_factory->GetOptions()->enableHDR && m_presenter->CheckColorSpaceSupport(ColorSpace);
++      return m_factory->GetOptions()->enableHDR
++          && wsi::isHdrEnabled(m_descFs.Windowed ? wsi::getWindowMonitor(m_window) : m_monitor)
++          && m_presenter->CheckColorSpaceSupport(ColorSpace);
+ 
+     return false;
+   }
+diff --git a/src/dxgi/dxgi_swapchain.h b/src/dxgi/dxgi_swapchain.h
+--- a/src/dxgi/dxgi_swapchain.h
++++ b/src/dxgi/dxgi_swapchain.h
+@@ -191,6 +191,8 @@
+     DXGI_SWAP_CHAIN_FULLSCREEN_DESC m_descFs;
+     UINT                            m_presentId;
+     bool                            m_ModeChangeInProgress = false;
++    bool                            m_deferredFullscreen = false;
++    VkExtent2D                      m_fullscreenResizeFrom = {};
+ 
+     Com<IDXGIVkSwapChain>           m_presenter;
+     Com<IDXGIVkSwapChain1>          m_presenter1;
+@@ -229,6 +231,8 @@
+     
+     HRESULT RestoreDisplayMode(
+             HMONITOR                hMonitor);
++
++    void UpdateFullscreenResolution();
+     
+     HRESULT GetSampleCount(
+             UINT                    Count,
+diff --git a/src/dxvk/dxvk_presenter.cpp b/src/dxvk/dxvk_presenter.cpp
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -99,14 +99,21 @@
+     updateSwapChain();
+ 
+     // Don't acquire if we already did so after present
+-    if (m_acquireStatus == VK_NOT_READY && m_swapchain) {
+-      PresenterSync sync = m_semaphores.at(m_frameIndex);
++    if ((m_acquireStatus == VK_NOT_READY || m_acquireStatus == VK_TIMEOUT) && m_swapchain) {
++      PresenterSync& sync = m_semaphores.at(m_frameIndex);
+ 
+       waitForSwapchainFence(sync);
+ 
+       m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+         m_swapchain, std::numeric_limits<uint64_t>::max(),
+         sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
++    }
++
++    // Wine's managed child surfaces can return early to avoid blocking window
++    // updates. Keep the last frame and let the caller retry without recreating.
++    if (m_swapchain && (m_acquireStatus == VK_NOT_READY || m_acquireStatus == VK_TIMEOUT)) {
++      m_acquireStatus = VK_NOT_READY;
++      return VK_NOT_READY;
+     }
+ 
+     // This is a normal occurence, but may be useful for
+@@ -126,11 +133,18 @@
+       if (vr != VK_SUCCESS)
+         return softError(vr);
+ 
+-      PresenterSync sync = m_semaphores.at(m_frameIndex);
++      PresenterSync& sync = m_semaphores.at(m_frameIndex);
+ 
+       m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+         m_swapchain, std::numeric_limits<uint64_t>::max(),
+         sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
++
++      // A fresh swapchain can also be temporarily unavailable. Do not expose
++      // an image or set m_presentPending until acquisition actually succeeds.
++      if (m_acquireStatus == VK_NOT_READY || m_acquireStatus == VK_TIMEOUT) {
++        m_acquireStatus = VK_NOT_READY;
++        return VK_NOT_READY;
++      }
+ 
+       if (m_acquireStatus < 0) {
+         Logger::info(str::format("Presenter: Got ", m_acquireStatus, " from fresh swapchain"));
+@@ -882,6 +896,26 @@
+     swapInfo.imageSharingMode       = VK_SHARING_MODE_EXCLUSIVE;
+     swapInfo.preTransform           = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+     swapInfo.compositeAlpha         = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++
++    // Layered overlay (WINE_LAYERED_OVERLAY_ALPHA): request per-pixel alpha compositing
++    // so transparent regions show the desktop instead of an opaque black box. The value
++    // selects the blend mode for testing without a rebuild: 1 = premultiplied, 2 = straight.
++    if (std::string overlayAlpha = env::getEnvVar("WINE_LAYERED_OVERLAY_ALPHA"); !overlayAlpha.empty()) {
++      VkCompositeAlphaFlagsKHR supported = caps.surfaceCapabilities.supportedCompositeAlpha;
++      VkCompositeAlphaFlagBitsKHR want = (overlayAlpha == "2")
++        ? VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR : VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
++      VkCompositeAlphaFlagBitsKHR alt = (overlayAlpha == "2")
++        ? VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR : VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
++      // On X11 the driver typically exposes only INHERIT (the per-pixel alpha comes from
++      // the window's ARGB visual); PRE/POST are mainly a Wayland thing. Try the requested
++      // mode, then the other, then INHERIT, before giving up to OPAQUE.
++      if (supported & want) swapInfo.compositeAlpha = want;
++      else if (supported & alt) swapInfo.compositeAlpha = alt;
++      else if (supported & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) swapInfo.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
++      Logger::info(str::format("Layered overlay: compositeAlpha -> ", uint32_t(swapInfo.compositeAlpha),
++        " (surface supports ", uint32_t(supported), ")"));
++    }
++
+     swapInfo.presentMode            = m_presentMode;
+     swapInfo.clipped                = VK_TRUE;
+ 
+diff --git a/src/util/config/config.cpp b/src/util/config/config.cpp
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -297,10 +297,12 @@
+     { R"(\\MarySkelter2\.exe$)", {{
+       { "d3d11.disableMsaa",                "True" },
+     }} },
+-    /* Final Fantasy XIV: Uses lots of HVV and    *
+-     * also reads some uncached memory.           */
++    /* Final Fantasy XIV: Uses lots of HVV and reads uncached memory.
++     * Keep fullscreen on focus loss instead of restoring the saved small
++     * window, which drops Wine's fullscreen upscaling when using another monitor. */
+     { R"(\\ffxiv_dx11\.exe$)", {{
+       { "d3d11.cachedDynamicResources",       "vi" },
++      { "dxgi.keepFullscreenOnFocusLoss",   "True" },
+     }} },
+     /* Final Fantasy XV: VXAO does thousands of   *
+      * draw calls with the same UAV bound         */
+@@ -317,6 +319,10 @@
+     /* AoE 2 DE - runs poorly for some users      */
+     { R"(\\AoE2DE_s\.exe$)", {{
+       { "d3d11.cachedDynamicResources",        "a" },
++    }} },
++    /* Assassin's Creed DX10: keep fullscreen when focus moves away. */
++    { R"(\\AssassinsCreed_Dx10\.exe$)", {{
++      { "dxgi.keepFullscreenOnFocusLoss",   "True" },
+     }} },
+     /* Assassin's Creed 3 and 4                   */
+     { R"(\\ac(3|4bf)[sm]p\.exe$)", {{
+@@ -485,6 +491,11 @@
+     { R"(\\LEGOLCUR_DX11\.exe$)", {{
+       { "d3d11.disableDirectImageMapping",  "True" },
+     }} },
++    /* Black Desert: Wine preserves fullscreen on application deactivation.
++     * Do not independently leave it again when DXGI detects foreground loss. */
++    { R"(\\blackdesert64\.exe$)", {{
++      { "dxgi.keepFullscreenOnFocusLoss",   "True" },
++    }} },
+     /* Wargame: European Escalation: Broken gamma   *
+      * ramp when nvapi is available for some reason */
+     { R"(\\Wargame European Escalation\\WarGame\.exe$)", {{
+@@ -518,6 +529,13 @@
+     /**********************************************/
+     /* D3D9 GAMES                                 */
+     /**********************************************/
++
++    /* Lineage II: Purple On probes D3D11 with a temporary fullscreen
++     * swapchain on the game's D3D9 window, without ever presenting. */
++    { R"(\\L2\.bin$)", {{
++      { "dxgi.deferSurfaceCreation",        "True" },
++      { "dxgi.deferInitialFullscreen",      "True" },
++    }} },
+ 
+     /* A Hat in Time                              */
+     { R"(\\HatinTimeGame\.exe$)", {{
+diff --git a/src/wsi/win32/wsi_monitor_win32.cpp b/src/wsi/win32/wsi_monitor_win32.cpp
+--- a/src/wsi/win32/wsi_monitor_win32.cpp
++++ b/src/wsi/win32/wsi_monitor_win32.cpp
+@@ -7,6 +7,7 @@
+ #include "../../util/util_string.h"
+ 
+ #include <cstring>
++#include <cwchar>
+ #include <set>
+ 
+ #include <setupapi.h>
+@@ -221,6 +222,59 @@
+           HMONITOR         hMonitor,
+           WsiMode*         pMode) {
+     return retrieveDisplayMode(hMonitor, ENUM_REGISTRY_SETTINGS, pMode);
++  }
++
++  bool Win32WsiDriver::isHdrEnabled(HMONITOR hMonitor) {
++    WCHAR displayName[32];
++    if (!getDisplayName(hMonitor, displayName))
++      return false;
++
++    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
++    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
++    UINT32 pathCount = 0, modeCount = 0;
++    LONG result;
++
++    do {
++      if (::GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS)
++        return false;
++
++      paths.resize(pathCount);
++      modes.resize(modeCount);
++      result = ::QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,
++        &pathCount, paths.data(), &modeCount, modes.data(), nullptr);
++    } while (result == ERROR_INSUFFICIENT_BUFFER);
++
++    if (result != ERROR_SUCCESS)
++      return false;
++
++    bool found = false;
++    for (UINT32 i = 0; i < pathCount; i++) {
++      const auto& path = paths[i];
++      DISPLAYCONFIG_SOURCE_DEVICE_NAME source = { };
++      source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
++      source.header.size = sizeof(source);
++      source.header.adapterId = path.sourceInfo.adapterId;
++      source.header.id = path.sourceInfo.id;
++      if (::DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS)
++        return false;
++      if (std::wcscmp(source.viewGdiDeviceName, displayName))
++        continue;
++
++      DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color = { };
++      color.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
++      color.header.size = sizeof(color);
++      color.header.adapterId = path.targetInfo.adapterId;
++      color.header.id = path.targetInfo.id;
++      if (::DisplayConfigGetDeviceInfo(&color.header) != ERROR_SUCCESS)
++        return false;
++
++      // A cloned output must be HDR-enabled on every matching target.
++      if (!color.advancedColorSupported || !color.advancedColorEnabled || color.advancedColorForceDisabled)
++        return false;
++      found = true;
++    }
++
++    return found;
+   }
+ 
+   static std::wstring getMonitorDevicePath(HMONITOR hMonitor) {
+diff --git a/src/wsi/win32/wsi_platform_win32.h b/src/wsi/win32/wsi_platform_win32.h
+--- a/src/wsi/win32/wsi_platform_win32.h
++++ b/src/wsi/win32/wsi_platform_win32.h
+@@ -43,6 +43,8 @@
+             WsiMode*         pMode);
+ 
+     virtual WsiEdidData getMonitorEdid(HMONITOR hMonitor);
++
++    bool isHdrEnabled(HMONITOR hMonitor) override;
+ 
+     // Window
+ 
+diff --git a/src/wsi/wsi_monitor.h b/src/wsi/wsi_monitor.h
+--- a/src/wsi/wsi_monitor.h
++++ b/src/wsi/wsi_monitor.h
+@@ -149,4 +149,12 @@
+     */
+   WsiEdidData getMonitorEdid(HMONITOR hMonitor);
+ 
++  /**
++    * \brief Whether HDR is enabled on the monitor
++    *
++    * Win32 queries the active output, falling back to SDR on failure.
++    * Backends without an output HDR query retain their existing opt-in.
++    */
++  bool isHdrEnabled(HMONITOR hMonitor);
++
+ }
+diff --git a/src/wsi/wsi_platform.cpp b/src/wsi/wsi_platform.cpp
+--- a/src/wsi/wsi_platform.cpp
++++ b/src/wsi/wsi_platform.cpp
+@@ -205,4 +205,8 @@
+     return s_driver->getMonitorEdid(hMonitor);
+   }
+ 
++  bool isHdrEnabled(HMONITOR hMonitor) {
++    return s_driver->isHdrEnabled(hMonitor);
++  }
++
+ }
+diff --git a/src/wsi/wsi_platform.h b/src/wsi/wsi_platform.h
+--- a/src/wsi/wsi_platform.h
++++ b/src/wsi/wsi_platform.h
+@@ -43,6 +43,8 @@
+             WsiMode*         pMode) = 0;
+ 
+     virtual WsiEdidData getMonitorEdid(HMONITOR hMonitor) = 0;
++
++    virtual bool isHdrEnabled(HMONITOR) { return true; }
+ 
+     // Window
+ 

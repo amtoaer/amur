@@ -1,0 +1,72 @@
+Subject: [PATCH] layout: let pointer hits pass through holes in client input
+See https://github.com/niri-wm/niri/issues/4380.
+Keep activation outside the client geometry for borders and fullscreen margins.
+The existing input check retains precedence for popups and subsurfaces.
+
+diff --git a/src/layout/tile.rs b/src/layout/tile.rs
+--- a/src/layout/tile.rs
++++ b/src/layout/tile.rs
+@@ -1043,6 +1043,7 @@
+     fn is_in_activation_region(&self, point: Point<f64, Logical>) -> bool {
+         let activation_region = Rectangle::from_size(self.tile_size());
+         activation_region.contains(point)
++            && !Rectangle::new(self.window_loc(), self.window_size()).contains(point)
+     }
+ 
+     pub fn hit(&self, point: Point<f64, Logical>) -> Option<HitType> {
+diff --git a/src/layout/tests.rs b/src/layout/tests.rs
+--- a/src/layout/tests.rs
++++ b/src/layout/tests.rs
+@@ -30,6 +30,7 @@
+     parent_id: Cell<Option<usize>>,
+     bbox: Cell<Rectangle<i32, Logical>>,
+     initial_bbox: Rectangle<i32, Logical>,
++    input_region: Cell<Option<Rectangle<f64, Logical>>>,
+     requested_size: Cell<Option<Size<i32, Logical>>>,
+     // Emulates a configure that the window hasn't responded to yet.
+     pending_configure: Cell<bool>,
+@@ -86,6 +87,7 @@
+             parent_id: Cell::new(params.parent_id),
+             bbox: Cell::new(params.bbox),
+             initial_bbox: params.bbox,
++            input_region: Cell::new(None),
+             requested_size: Cell::new(None),
+             pending_configure: Cell::new(false),
+             forced_size: Cell::new(None),
+@@ -172,8 +174,12 @@
+         (0, 0).into()
+     }
+ 
+-    fn is_in_input_region(&self, _point: Point<f64, Logical>) -> bool {
+-        false
++    fn is_in_input_region(&self, point: Point<f64, Logical>) -> bool {
++        self.0
++            .input_region
++            .get()
++            .unwrap_or_else(|| Rectangle::from_size(self.size().to_f64()))
++            .contains(point)
+     }
+ 
+     fn request_size(
+@@ -5435,6 +5441,21 @@
+ }
+ 
+ #[test]
++fn floating_input_hole_reaches_tiled_window() {
++    let layout = focused_window_above_floating_layout(false);
++    let pos = tiled_and_floating_overlap(&layout);
++    let ws = layout.active_workspace().unwrap();
++    let (floating, hit) = ws.window_under(pos).unwrap();
++    assert_eq!(floating.id(), &2);
++    assert!(matches!(hit, HitType::Input { .. }));
++
++    floating.0.input_region.set(Some(Rectangle::default()));
++    let (below, hit) = ws.window_under(pos).unwrap();
++    assert_eq!(below.id(), &1);
++    assert!(matches!(hit, HitType::Input { .. }));
++}
++
++#[test]
+ fn focused_tiled_window_goes_above_floating() {
+     let mut layout = focused_window_above_floating_layout(true);
+     let pos = tiled_and_floating_overlap(&layout);

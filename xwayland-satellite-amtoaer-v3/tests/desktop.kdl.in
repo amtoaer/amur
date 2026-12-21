@@ -1,0 +1,21 @@
+xwayland-satellite {
+    off
+}
+animations {
+    off
+}
+layout {
+    gaps 0
+    border { off; }
+    focus-ring { off; }
+    default-column-width { proportion 1.0; }
+}
+output "winit" {
+    scale SCALETEST
+}
+
+window-rule {
+    match app-id="^steam_app_3213850$"
+    open-floating true
+    default-floating-position x=0 y=0 relative-to="top-left"
+}

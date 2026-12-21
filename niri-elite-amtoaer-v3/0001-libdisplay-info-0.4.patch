@@ -1,0 +1,48 @@
+Subject: [PATCH] Build against libdisplay-info 0.4 on Arch
+Adapted from niri-wm/niri#4916 by Reilly Brogan and Ivan Molodetskikh
+(upstream 0cc53dd792dc308101308f9a6f37c3e2e3b3b953), as in Arch niri 26.04-2.
+Keep the Elite fork of Smithay and the rest of its dependency graph.
+
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -129,6 +129,9 @@
+     "wayland_frontend",
+ ]
+ 
++[patch.crates-io]
++libdisplay-info = { path = "../libdisplay-info-rs/libdisplay-info" }
++
+ [dev-dependencies]
+ approx = "0.5.1"
+ calloop-wayland-source = "0.4.1"
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1933,8 +1933,6 @@
+ [[package]]
+ name = "libdisplay-info"
+ version = "0.3.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "59fd96dbb2381ff31f314f07accbdf8550febdcc5cd8761ecaf7c1763361c359"
+ dependencies = [
+  "bitflags 2.13.2",
+  "libc",
+@@ -1946,8 +1944,6 @@
+ [[package]]
+ name = "libdisplay-info-derive"
+ version = "0.1.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8dc2c710cf5819e91220a446d9e64acc6814386cc22c509c3f0df83c0b874a98"
+ dependencies = [
+  "proc-macro2",
+  "quote",
+@@ -1957,8 +1953,6 @@
+ [[package]]
+ name = "libdisplay-info-sys"
+ version = "0.3.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "26590d55b8819f9c6b0d95d9d12dc9edbfd1f2413e88814a33b631ac049bb51f"
+ dependencies = [
+  "semver",
+  "system-deps",

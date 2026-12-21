@@ -1,0 +1,212 @@
+Subject: [PATCH] DXGI: defer surface creation until DirectComposition commits a target
+Adapted from Zhiyi Zhang's DXVK composition enablement (3c4c6899) and
+extended for the paired Wine dcomp patch. Replace the dummy HWND with a
+one-shot binding through IDXGISwapChain private data. An unbound surface
+returns DXGI_STATUS_OCCLUDED without creating an extra presentation window.
+
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -291,7 +291,7 @@
+       return E_NOTIMPL;
+     }
+ 
+-    Logger::warn("DxgiFactory::CreateSwapChainForComposition: Creating dummy swap chain");
++    Logger::info("DxgiFactory::CreateSwapChainForComposition: GE-gogh: deferring surface to DirectComposition commit");
+ 
+     return CreateSwapChainBase(pDevice,
+       nullptr, pDesc, nullptr, pRestrictToOutput, ppSwapChain);
+@@ -556,7 +556,7 @@
+     Com<IDXGIVkSwapChainFactory> dxvkFactory;
+ 
+     if (SUCCEEDED(pDevice->QueryInterface(IID_PPV_ARGS(&dxvkFactory)))) {
+-      Com<IDXGIVkSurfaceFactory> surfaceFactory = new DxgiSurfaceFactory(
++      Com<DxgiSurfaceFactory> surfaceFactory = new DxgiSurfaceFactory(
+         m_instance->vki()->getLoaderProc(), hWnd);
+ 
+       Com<IDXGIVkSwapChain> presenter;
+@@ -567,7 +567,7 @@
+         return hr;
+       }
+ 
+-      frontendSwapChain = new DxgiSwapChain(this, presenter.ptr(), hWnd, &desc, &fsDesc, pDevice);
++      frontendSwapChain = new DxgiSwapChain(this, presenter.ptr(), surfaceFactory.ptr(), hWnd, &desc, &fsDesc, pDevice);
+     } else {
+       Logger::err("DXGI: CreateSwapChainForHwnd: Unsupported device type");
+       return DXGI_ERROR_UNSUPPORTED;
+diff --git a/src/dxgi/dxgi_options.cpp b/src/dxgi/dxgi_options.cpp
+--- a/src/dxgi/dxgi_options.cpp
++++ b/src/dxgi/dxgi_options.cpp
+@@ -217,8 +217,8 @@
+     this->syncInterval     = config.getOption<int32_t>("dxgi.syncInterval", -1);
+     this->forceRefreshRate = config.getOption<int32_t>("dxgi.forceRefreshRate", 0u);
+ 
+-    // We don't support dcomp swapchains and some games may rely on them failing on creation
+-    this->enableDummyCompositionSwapchain = config.getOption<bool>("dxgi.enableDummyCompositionSwapchain", false);
++    // The matching dcomp.dll binds a composition swap chain to its target window.
++    this->enableDummyCompositionSwapchain = config.getOption<bool>("dxgi.enableDummyCompositionSwapchain", true);
+     this->deferInitialFullscreen = config.getOption<bool>("dxgi.deferInitialFullscreen", false);
+     this->keepFullscreenOnFocusLoss = config.getOption<bool>("dxgi.keepFullscreenOnFocusLoss", false);
+ 
+diff --git a/src/dxgi/dxgi_surface.cpp b/src/dxgi/dxgi_surface.cpp
+--- a/src/dxgi/dxgi_surface.cpp
++++ b/src/dxgi/dxgi_surface.cpp
+@@ -5,15 +5,7 @@
+ namespace dxvk {
+ 
+   DxgiSurfaceFactory::DxgiSurfaceFactory(PFN_vkGetInstanceProcAddr vulkanLoaderProc, HWND hWnd)
+-  : m_vkGetInstanceProcAddr(vulkanLoaderProc), m_window(hWnd), m_ownsWindow(!hWnd) {
+-    if (!m_window)
+-      m_window = CreateDummyWindow();
+-  }
+-
+-
+-  DxgiSurfaceFactory::~DxgiSurfaceFactory() {
+-    if (m_ownsWindow)
+-      DestroyDummyWindow();
++  : m_vkGetInstanceProcAddr(vulkanLoaderProc), m_window(hWnd) {
+   }
+ 
+ 
+@@ -44,49 +36,10 @@
+           VkInstance                Instance,
+           VkPhysicalDevice          Adapter,
+           VkSurfaceKHR*             pSurface) {
+-    return wsi::createSurface(m_window, m_vkGetInstanceProcAddr, Instance, pSurface);
+-  }
+-
+-
+-  HWND DxgiSurfaceFactory::CreateDummyWindow() {
+-#ifdef _WIN32
+-    static std::atomic<bool> s_wndClassRegistered = { false };
+-
+-    HINSTANCE hInstance = ::GetModuleHandle(nullptr);
+-
+-    if (!s_wndClassRegistered.load()) {
+-      WNDCLASSEXW wndClass = { };
+-      wndClass.cbSize = sizeof(wndClass);
+-      wndClass.style = CS_HREDRAW | CS_VREDRAW;
+-      wndClass.lpfnWndProc = &::DefWindowProcW;
+-      wndClass.hInstance = hInstance;
+-      wndClass.lpszClassName = L"DXVKDUMMYWNDCLASS";
+-
+-      ATOM atom = ::RegisterClassExW(&wndClass);
+-
+-      if (!atom)
+-        Logger::warn("DxgiSurfaceFactory: Failed to register dummy window class");
+-
+-      s_wndClassRegistered.store(!!atom);
+-    }
+-
+-    HWND hWnd = ::CreateWindowW(L"DXVKDUMMYWNDCLASS", L"DXVKDUMMYWINDOW",
+-      WS_OVERLAPPEDWINDOW, 0, 0, 320, 240, nullptr, nullptr, hInstance, nullptr);
+-
+-    if (!hWnd)
+-      Logger::err("DxgiSurfaceFactory: Failed to create dummy window");
+-
+-    return hWnd;
+-#else
+-    return nullptr;
+-#endif
+-  }
+-
+-
+-  void DxgiSurfaceFactory::DestroyDummyWindow() {
+-#ifdef _WIN32
+-    DestroyWindow(m_window);
+-#endif
++    HWND window = m_window.load();
++    if (!window)
++      return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
++    return wsi::createSurface(window, m_vkGetInstanceProcAddr, Instance, pSurface);
+   }
+ 
+ }
+diff --git a/src/dxgi/dxgi_surface.h b/src/dxgi/dxgi_surface.h
+--- a/src/dxgi/dxgi_surface.h
++++ b/src/dxgi/dxgi_surface.h
+@@ -22,7 +22,7 @@
+             PFN_vkGetInstanceProcAddr vulkanLoaderProc,
+             HWND                      hWnd);
+ 
+-    ~DxgiSurfaceFactory();
++    void bindWindow(HWND hwnd) { m_window.store(hwnd); }
+ 
+     HRESULT STDMETHODCALLTYPE QueryInterface(
+             REFIID                    riid,
+@@ -36,13 +36,8 @@
+   private:
+ 
+     PFN_vkGetInstanceProcAddr m_vkGetInstanceProcAddr = nullptr;
+-    HWND                      m_window = nullptr;
+-    bool                      m_ownsWindow = false;
+-
+-    HWND CreateDummyWindow();
+-
+-    void DestroyDummyWindow();
++    std::atomic<HWND>         m_window = nullptr;
+ 
+   };
+-  
++
+ }
+diff --git a/src/dxgi/dxgi_swapchain.cpp b/src/dxgi/dxgi_swapchain.cpp
+--- a/src/dxgi/dxgi_swapchain.cpp
++++ b/src/dxgi/dxgi_swapchain.cpp
+@@ -11,11 +11,13 @@
+   DxgiSwapChain::DxgiSwapChain(
+           DxgiFactory*                pFactory,
+           IDXGIVkSwapChain*           pPresenter,
++          DxgiSurfaceFactory*         pSurfaceFactory,
+           HWND                        hWnd,
+     const DXGI_SWAP_CHAIN_DESC1*      pDesc,
+     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*  pFullscreenDesc,
+           IUnknown*                   pDevice)
+   : m_factory   (pFactory),
++    m_compositionSurface(hWnd ? nullptr : pSurfaceFactory),
+     m_window    (hWnd),
+     m_desc      (*pDesc),
+     m_descFs    (*pFullscreenDesc),
+@@ -392,6 +394,15 @@
+ 
+     if (wsi::isWindow(m_window) || !m_window) {
+       std::lock_guard<dxvk::mutex> lockBuf(m_lockBuffer);
++      if (m_compositionSurface) {
++        static const GUID targetHwnd = {0x8b085368, 0x525e, 0x4560, {0x89,0xfb,0xb8,0xd8,0x9a,0x42,0x37,0xc1}};
++        HWND target = nullptr;
++        UINT size = sizeof(target);
++        if (FAILED(GetPrivateData(targetHwnd, &size, &target)) || !wsi::isWindow(target))
++          return DXGI_STATUS_OCCLUDED;
++        m_compositionSurface->bindWindow(target);
++        m_compositionSurface = nullptr;
++      }
+       hr = m_presenter->Present(SyncInterval, PresentFlags, pPresentParameters);
+     }
+ 
+diff --git a/src/dxgi/dxgi_swapchain.h b/src/dxgi/dxgi_swapchain.h
+--- a/src/dxgi/dxgi_swapchain.h
++++ b/src/dxgi/dxgi_swapchain.h
+@@ -6,6 +6,7 @@
+ #include "dxgi_interfaces.h"
+ #include "dxgi_monitor.h"
+ #include "dxgi_object.h"
++#include "dxgi_surface.h"
+ 
+ #include "../d3d11/d3d11_interfaces.h"
+ 
+@@ -28,6 +29,7 @@
+     DxgiSwapChain(
+             DxgiFactory*                pFactory,
+             IDXGIVkSwapChain*           pPresenter,
++          DxgiSurfaceFactory*         pSurfaceFactory,
+             HWND                        hWnd,
+       const DXGI_SWAP_CHAIN_DESC1*      pDesc,
+       const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*  pFullscreenDesc,
+@@ -186,6 +188,7 @@
+     Com<IDXGIOutput1>               m_target;
+     Com<IDXGIVkMonitorInfo>         m_monitorInfo;
+     
++    Com<DxgiSurfaceFactory>         m_compositionSurface;
+     HWND                            m_window;
+     DXGI_SWAP_CHAIN_DESC1           m_desc;
+     DXGI_SWAP_CHAIN_FULLSCREEN_DESC m_descFs;
