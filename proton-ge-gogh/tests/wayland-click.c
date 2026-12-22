@@ -74,10 +74,12 @@ int main(int argc, char **argv) {
   int resize = argc == 2 && !strcmp(argv[1], "resize");
   int menu = argc == 4 && !strcmp(argv[3], "menu");
   int sample = argc == 4 && !strcmp(argv[3], "sample");
-  int hover = menu || (argc == 4 && !strcmp(argv[3], "hover"));
+  int gap = argc == 4 && !strcmp(argv[3], "gap");
+  int handle = argc == 4 && !strcmp(argv[3], "handle");
+  int hover = menu || gap || (argc == 4 && !strcmp(argv[3], "hover"));
   int notch = argc == 4 && !strcmp(argv[3], "notch");
-  int step = argc == 4 && !strcmp(argv[3], "fast") ? 32 :
-             argc == 4 && !strcmp(argv[3], "slow") ? 8 : 0;
+  int slow = handle || (argc == 4 && !strcmp(argv[3], "slow"));
+  int step = argc == 4 && !strcmp(argv[3], "fast") ? 32 : slow ? 8 : 0;
   if ((!mark && !resize && !sample && !hover && !notch && !step && argc != 3) || !token || !getenv("DISPLAY") || !getenv("GE_TEST_DISPLAY") ||
       strcmp(getenv("DISPLAY"), getenv("GE_TEST_DISPLAY")))
     return 1;
@@ -98,7 +100,7 @@ int main(int argc, char **argv) {
     int x = atoi(argv[1]);
     if (x != 80 && (x != 240 || step))
       return 4;
-    int y = menu ? 208 : notch ? 92 : 120;
+    int y = menu ? 208 : notch ? 92 : gap ? 48 : handle ? 24 : 120;
     if (notch)
       x += 32;
     // The plugin reports its input mask before niri has necessarily
@@ -129,7 +131,8 @@ int main(int argc, char **argv) {
     }
     XTestFakeMotionEvent(d, DefaultScreen(d), x, y, 0);
     XFlush(d);
-    usleep(150000);
+    // Stay on the handle beyond the original leave deadline before pressing.
+    usleep(handle ? 350000 : 150000);
     if (!hover) {
       XTestFakeButtonEvent(d, 1, True, 0);
       if (step)

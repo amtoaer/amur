@@ -1,0 +1,182 @@
+Subject: [PATCH] dxvk: bound gogh Wayland waits and recreate a stalled surface
+
+An unmapped FIFO client can exhaust all WSI images. An infinite post-present
+acquire then prevents m_presentPending from clearing, including during
+ResizeBuffers and teardown. Use GE's existing retry path for short stalls.
+After four consecutive 250 ms timeouts request a fresh VkSurfaceKHR on the
+application thread. Pair with 0011 to also get a fresh wl_surface.
+
+Bound presentation feedback waits on both KHR paths so the latency worker
+can drain while the window changes role. Keep normal FIFO mode selection,
+image ownership and present fence synchronization intact.
+
+Use the same process and driver check to default the GE per-pixel
+compositing path on for gogh. Allow an explicit zero to disable it.
+
+diff --git a/src/dxvk/dxvk_presenter.cpp b/src/dxvk/dxvk_presenter.cpp
+index c7155a2..70fcf76 100644
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -9,6 +9,10 @@
+
+ namespace dxvk {
+
++  // At 4K a slow compositor may need more than 100 ms to recycle an image.
++  // Allow that without dropping a frame or losing incremental damage history.
++  constexpr uint64_t GoghWaitNs = 250'000'000ull;
++
+   const std::array<std::pair<VkColorSpaceKHR, VkColorSpaceKHR>, 2> Presenter::s_colorSpaceFallbacks = {{
+     { VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT, VK_COLOR_SPACE_HDR10_ST2084_EXT },
+
+@@ -25,6 +29,14 @@ namespace dxvk {
+     m_vki(device->instance()->vki()),
+     m_vkd(device->vkd()),
+     m_surfaceProc(std::move(proc)) {
++    // Keep the Steam game's chosen sync interval and present mode. Its
++    // ordinary window can stall on a resize even before DComp is active.
++#ifdef _WIN32
++    // Check the actual driver. Proton can fall back to X11.
++    m_goghWayland = str::tolower(env::getExeName()) == "gogh.exe"
++                 && ::GetModuleHandleW(L"winewayland.drv");
++#endif
++
+     // Only enable FSE if the user explicitly opts in. On Windows, FSE
+     // is required to support VRR or HDR, but blocks alt-tabbing or
+     // overlapping windows, which breaks a number of games.
+@@ -79,6 +91,23 @@ namespace dxvk {
+   }
+
+
++  VkResult Presenter::acquireImage(const PresenterSync& sync) {
++    // A Wayland subsurface can lose its presentation feedback on a role
++    // change. Bound both speculative and demand acquires. m_presentPending
++    // serializes the submission thread with the next application acquire.
++    uint64_t timeout = m_goghWayland ? GoghWaitNs : std::numeric_limits<uint64_t>::max();
++    VkResult result = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
++      m_swapchain, timeout, sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
++
++    // VK_NOT_READY is also used by GE's managed presenters. Only count
++    // actual timeouts on the same chain, never a missed refresh by itself.
++    if (m_goghWayland)
++      m_goghAcquireTimeouts = result == VK_TIMEOUT ? m_goghAcquireTimeouts + 1 : 0;
++
++    return result;
++  }
++
++
+   VkResult Presenter::acquireNextImage(PresenterSync& sync, Rc<DxvkImage>& image) {
+     std::unique_lock lock(m_surfaceMutex);
+
+@@ -96,6 +125,14 @@ namespace dxvk {
+     // Ensure that the swap chain gets recreated if it is dirty
+     bool hasSwapchain = m_swapchain != VK_NULL_HANDLE;
+
++    // Replacing the swapchain alone would leave the same blocked Wayland
++    // client in use. Invalidate under the surface lock, after prefetch has
++    // finished. The normal teardown drains the frame thread and WSI fences.
++    if (m_goghAcquireTimeouts >= 4) {
++      Logger::warn("Gogh: acquire stalled, recreating Wayland presentation surface");
++      m_dirtySurface = true;
++    }
++
+     updateSwapChain();
+
+     // Don't acquire if we already did so after present
+@@ -104,9 +141,7 @@ namespace dxvk {
+
+       waitForSwapchainFence(sync);
+
+-      m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+-        m_swapchain, std::numeric_limits<uint64_t>::max(),
+-        sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
++      m_acquireStatus = acquireImage(sync);
+     }
+
+     // Wine's managed child surfaces can return early to avoid blocking window
+@@ -135,9 +170,7 @@ namespace dxvk {
+
+       PresenterSync& sync = m_semaphores.at(m_frameIndex);
+
+-      m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+-        m_swapchain, std::numeric_limits<uint64_t>::max(),
+-        sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
++      m_acquireStatus = acquireImage(sync);
+
+       // A fresh swapchain can also be temporarily unavailable. Do not expose
+       // an image or set m_presentPending until acquisition actually succeeds.
+@@ -354,9 +387,7 @@ namespace dxvk {
+       PresenterSync& nextSync = m_semaphores.at(m_frameIndex);
+       waitForSwapchainFence(nextSync);
+
+-      m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+-        m_swapchain, std::numeric_limits<uint64_t>::max(),
+-        nextSync.acquire, VK_NULL_HANDLE, &m_imageIndex);
++      m_acquireStatus = acquireImage(nextSync);
+     }
+
+     // Recreate the swapchain on the next acquire, even if we get suboptimal.
+@@ -900,7 +931,9 @@ namespace dxvk {
+     // Layered overlay (WINE_LAYERED_OVERLAY_ALPHA): request per-pixel alpha compositing
+     // so transparent regions show the desktop instead of an opaque black box. The value
+     // selects the blend mode for testing without a rebuild: 1 = premultiplied, 2 = straight.
+-    if (std::string overlayAlpha = env::getEnvVar("WINE_LAYERED_OVERLAY_ALPHA"); !overlayAlpha.empty()) {
++    // Keep GE's non-empty value check outside gogh's native Wayland path.
++    const auto overlayAlpha = env::getEnvVar("WINE_LAYERED_OVERLAY_ALPHA");
++    if (m_goghWayland ? overlayAlpha != "0" : !overlayAlpha.empty()) {
+       VkCompositeAlphaFlagsKHR supported = caps.surfaceCapabilities.supportedCompositeAlpha;
+       VkCompositeAlphaFlagBitsKHR want = (overlayAlpha == "2")
+         ? VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR : VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+@@ -2084,6 +2117,7 @@ namespace dxvk {
+     m_dynamicModes.clear();
+
+     m_swapchain = VK_NULL_HANDLE;
++    m_goghAcquireTimeouts = 0;
+     m_acquireStatus = VK_NOT_READY;
+
+     m_presentPending = false;
+@@ -2199,17 +2233,20 @@ namespace dxvk {
+                      || frame.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+
+       if (!waited && isFifoMode && frame.result >= 0 && m_hasPresentWait) {
++        // A lost presentation report must not stall frame latency or
++        // teardown. This is pacing feedback, not a GPU completion fence.
++        uint64_t timeout = m_goghWayland ? GoghWaitNs : std::numeric_limits<uint64_t>::max();
+         VkResult vr;
+
+         if (m_device->features().khrPresentWait2.presentWait2) {
+           VkPresentWait2InfoKHR waitInfo = { VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR };
+           waitInfo.presentId = frame.frameId;
+-          waitInfo.timeout = std::numeric_limits<uint64_t>::max();
++          waitInfo.timeout = timeout;
+
+           vr = m_vkd->vkWaitForPresent2KHR(m_vkd->device(), m_swapchain, &waitInfo);
+         } else {
+           vr = m_vkd->vkWaitForPresentKHR(m_vkd->device(),
+-            m_swapchain, frame.frameId, std::numeric_limits<uint64_t>::max());
++            m_swapchain, frame.frameId, timeout);
+         }
+
+         if (vr < 0 && vr != VK_ERROR_OUT_OF_DATE_KHR && vr != VK_ERROR_SURFACE_LOST_KHR)
+diff --git a/src/dxvk/dxvk_presenter.h b/src/dxvk/dxvk_presenter.h
+index 008e4c3..1c182b6 100644
+--- a/src/dxvk/dxvk_presenter.h
++++ b/src/dxvk/dxvk_presenter.h
+@@ -392,6 +392,9 @@ namespace dxvk {
+     uint32_t                    m_imageIndex = 0;
+     uint32_t                    m_frameIndex = 0;
+
++    bool                        m_goghWayland = false;
++    uint32_t                    m_goghAcquireTimeouts = 0;
++
+     VkResult                    m_acquireStatus = VK_NOT_READY;
+     bool                        m_presentPending = false;
+     bool                        m_presentRepaint = false;
+@@ -441,6 +444,8 @@ namespace dxvk {
+
+     void updateSwapChain();
+
++    VkResult acquireImage(const PresenterSync& sync);
++
+     VkResult recreateSwapChain();
+
+     VkResult createSwapChain();

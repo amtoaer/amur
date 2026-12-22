@@ -11,11 +11,42 @@ window, including in xdg mode, so dragging never switches presenters.
 On pointer leave, update Wine's last position inside a transparent
 gap without warping the host cursor. Skip active button grabs.
 
+Expose pointer focus on the companion HWND, scoped to the activation
+that received wl_pointer.enter. Clear it even during implicit grabs.
+
 diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
-index a4615ac..b5a91bb 100644
+index a4615ac..abde292 100644
 --- a/dlls/winewayland.drv/wayland_pointer.c
 +++ b/dlls/winewayland.drv/wayland_pointer.c
-@@ -229,21 +229,92 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
+@@ -195,6 +195,19 @@ static void pointer_handle_motion(void *data, struct wl_pointer *wl_pointer,
+ static void wayland_set_cursor(HWND hwnd, HCURSOR hcursor, BOOL use_hcursor);
+ static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer);
+
++/* The layer has no keyboard focus. Publish the compositor's actual hit
++ * before forwarding mouse input. GetCursorPos alone may be a synthetic
++ * leave point, or the last position from the previous toplevel. */
++static void gogh_pointer_focus(HWND hwnd, BOOL inside)
++{
++    HANDLE target;
++
++    if (!hwnd || !NtUserGetProp(hwnd, u"AMUR.gogh.layer")) return;
++    target = NtUserGetProp(hwnd, u"AMUR.gogh.alpha.target");
++    if (inside && target) NtUserSetProp(hwnd, u"AMUR.gogh.pointer", target);
++    else NtUserRemoveProp(hwnd, u"AMUR.gogh.pointer");
++}
++
+ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
+                                  uint32_t serial, struct wl_surface *wl_surface,
+                                  wl_fixed_t sx, wl_fixed_t sy)
+@@ -216,6 +229,7 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
+     pointer->enter_serial = serial;
+     pthread_mutex_unlock(&pointer->mutex);
+
++    gogh_pointer_focus(hwnd, TRUE);
+     wayland_pointer_reset_frame();
+
+     /* The cursor is undefined at every enter, so we set it again with
+@@ -229,21 +243,93 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
      pointer_handle_frame(NULL, pointer->wl_pointer);
  }
 
@@ -105,11 +136,32 @@ index a4615ac..b5a91bb 100644
      pointer->enter_serial = 0;
      pthread_mutex_unlock(&pointer->mutex);
 +
++    gogh_pointer_focus(hwnd, FALSE);
 +    if (notify) gogh_pointer_leave(hwnd, x, y);
  }
 
  static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
-@@ -1419,6 +1490,9 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+@@ -595,6 +681,7 @@ void wayland_pointer_init(struct wl_pointer *wl_pointer)
+ void wayland_pointer_deinit(void)
+ {
+     struct wayland_pointer *pointer = &process_wayland.pointer;
++    HWND hwnd;
+
+     pthread_mutex_lock(&pointer->mutex);
+     if (pointer->zwp_confined_pointer_v1)
+@@ -619,9 +706,11 @@ void wayland_pointer_deinit(void)
+     }
+     wl_pointer_release(pointer->wl_pointer);
+     pointer->wl_pointer = NULL;
++    hwnd = pointer->focused_hwnd;
+     pointer->focused_hwnd = NULL;
+     pointer->enter_serial = 0;
+     pthread_mutex_unlock(&pointer->mutex);
++    gogh_pointer_focus(hwnd, FALSE);
+ }
+
+ /***********************************************************************
+@@ -1419,6 +1508,9 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
      if ((surface = data->wayland_surface))
      {
          wl_surface = surface->wl_surface;
@@ -120,7 +172,7 @@ index a4615ac..b5a91bb 100644
          warp.x = cursor_pos.x - surface->window.rect.left;
          warp.y = cursor_pos.y - surface->window.rect.top;
 diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
-index 74b2436..3e6a092 100644
+index 74b2436..ff188a8 100644
 --- a/dlls/winewayland.drv/wayland_surface.c
 +++ b/dlls/winewayland.drv/wayland_surface.c
 @@ -28,6 +28,7 @@
@@ -141,20 +193,21 @@ index 74b2436..3e6a092 100644
      {
          region = wl_compositor_create_region(process_wayland.wl_compositor);
          if (region) wl_surface_set_input_region(surface->wl_surface, region);
-@@ -151,6 +153,12 @@ static HRGN wayland_surface_get_window_shape_region(HWND hwnd)
+@@ -151,6 +153,13 @@ static HRGN wayland_surface_get_window_shape_region(HWND hwnd)
      return shape_region;
  }
 
 +BOOL wayland_is_gogh_alpha_target(HWND hwnd)
 +{
-+    const char *enabled = getenv("GOGH_WAYLAND_ALPHA_INPUT");
-+    return enabled && !strcmp(enabled, "1") && NtUserGetProp(hwnd, u"AMUR.gogh.alpha.target");
++    /* DComp only publishes the per-session marker for enabled alpha input. */
++    return process_name && !strcmp(process_name, "gogh.exe") &&
++           NtUserGetProp(hwnd, u"AMUR.gogh.alpha.target");
 +}
 +
  void wayland_surface_sync_window_regions(struct wayland_surface *surface,
                                           struct window_surface *window_surface)
  {
-@@ -167,8 +175,14 @@ void wayland_surface_sync_window_regions(struct wayland_surface *surface,
+@@ -167,8 +176,14 @@ void wayland_surface_sync_window_regions(struct wayland_surface *surface,
              wayland_surface_get_window_shape_region(surface->hwnd);
 
      wayland_surface_sync_shape_input_region(surface, shape_region);
@@ -171,7 +224,7 @@ index 74b2436..3e6a092 100644
 
      if (owned_shape_region) NtGdiDeleteObjectApp(owned_shape_region);
  }
-@@ -2095,7 +2109,11 @@ static void wayland_surface_update_layer_config(struct wayland_surface *surface,
+@@ -2095,7 +2110,11 @@ static void wayland_surface_update_layer_config(struct wayland_surface *surface,
      POINT position = {rect->left, rect->top};
      RECT size = {0, 0, rect->right - rect->left, rect->bottom - rect->top};
 
@@ -184,7 +237,7 @@ index 74b2436..3e6a092 100644
      {
          position.x -= output_rect->left;
          position.y -= output_rect->top;
-@@ -2117,13 +2135,14 @@ static void wayland_surface_update_layer_config(struct wayland_surface *surface,
+@@ -2117,13 +2136,14 @@ static void wayland_surface_update_layer_config(struct wayland_surface *surface,
  /**********************************************************************
   *          wayland_surface_make_layer
   *
@@ -201,7 +254,7 @@ index 74b2436..3e6a092 100644
      struct wl_output *output;
      double initial_scale;
      RECT output_rect;
-@@ -2134,7 +2153,8 @@ void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rec
+@@ -2134,7 +2154,8 @@ void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rec
      output = layer_surface_get_output(rect, &output_rect, &initial_scale);
 
      if (surface->zwlr_layer_surface_v1 &&
@@ -211,7 +264,7 @@ index 74b2436..3e6a092 100644
          wayland_surface_clear_role(surface);
 
      if (surface->zwlr_layer_surface_v1)
-@@ -2150,14 +2170,21 @@ void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rec
+@@ -2150,14 +2171,21 @@ void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rec
      surface->role = WAYLAND_SURFACE_ROLE_LAYER;
      surface->layer_output = output;
      surface->layer_menu = menu;
@@ -235,7 +288,7 @@ index 74b2436..3e6a092 100644
                                                menu ? "wine-menu" : "wine-notification");
      if (!surface->zwlr_layer_surface_v1) goto err;
 
-@@ -2177,6 +2204,7 @@ void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rec
+@@ -2177,6 +2205,7 @@ void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rec
      wayland_surface_init_fractional_scale(surface, initial_scale);
      wayland_surface_update_layer_config(surface, rect, &output_rect);
      if (surface->layer_menu) wayland_set_layer_menu_hwnd(surface->hwnd);
@@ -243,15 +296,19 @@ index 74b2436..3e6a092 100644
 
      wl_surface_commit(surface->wl_surface);
      wl_display_flush(process_wayland.wl_display);
-@@ -2294,6 +2322,7 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+@@ -2294,6 +2323,11 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
 
      case WAYLAND_SURFACE_ROLE_LAYER:
          if (surface->layer_menu) wayland_clear_layer_menu_hwnd(surface->hwnd);
-+        if (surface->layer_companion) NtUserRemoveProp(surface->hwnd, u"AMUR.gogh.layer");
++        if (surface->layer_companion)
++        {
++            NtUserRemoveProp(surface->hwnd, u"AMUR.gogh.layer");
++            NtUserRemoveProp(surface->hwnd, u"AMUR.gogh.pointer");
++        }
          if (surface->zwlr_layer_surface_v1)
          {
              zwlr_layer_surface_v1_destroy(surface->zwlr_layer_surface_v1);
-@@ -2301,6 +2330,7 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+@@ -2301,6 +2335,7 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
          }
          surface->layer_output = NULL;
          surface->layer_menu = FALSE;

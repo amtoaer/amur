@@ -1,0 +1,23 @@
+Subject: [PATCH] winewayland: give gogh a fresh client on Vulkan surface replacement
+
+Paired with 0010. GE normally stashes the client across VkSurfaceKHR
+lifetimes on the same HWND. Do not recycle a stalled Wayland client when
+DXVK asks to replace it. Ordinary swapchain recreation on the existing
+VkSurfaceKHR still uses the same client.
+
+diff --git a/dlls/winewayland.drv/vulkan.c b/dlls/winewayland.drv/vulkan.c
+index ca024ce..024ecb5 100644
+--- a/dlls/winewayland.drv/vulkan.c
++++ b/dlls/winewayland.drv/vulkan.c
+@@ -48,6 +48,11 @@ static struct wayland_client_surface *stash_client_surface(HWND hwnd,
+     struct wayland_win_data *data;
+     BOOL preserve = process_name && !strcmp(process_name, "doometernalx64vk.exe");
+
++    /* DXVK recreates the VkSurface after sustained acquire timeouts.
++     * Do not hand gogh the same stalled wl_surface from the per-HWND
++     * cache. Leave both insertion and lookup to the other applications. */
++    if (process_name && !strcmp(process_name, "gogh.exe")) return NULL;
++
+     if (!(data = wayland_win_data_get(hwnd))) return NULL;
+
+     if (surface)

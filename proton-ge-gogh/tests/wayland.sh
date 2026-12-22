@@ -14,6 +14,16 @@ size=${4:-monitor}
 [[ $size == monitor || $size == small || $size == 4k ]]
 layer=${GOGH_WAYLAND_LAYER_SHELL:-1}
 [[ $layer == 0 || $layer == 1 ]]
+if [[ ${GE_TEST_ROOM:-0} == 1 ]]; then
+  [[ $size != small && ${WAYLANDDRV_FOCUS_LOSS:-1} != 0 ]]
+else
+  unset GE_TEST_ROOM
+fi
+if [[ ${GE_TEST_HANDLE:-0} != 1 ]]; then unset GE_TEST_HANDLE; fi
+if [[ -n ${GE_TEST_STALL:-} ]]; then
+  [[ $layer == 1 && $size == monitor && $GE_TEST_STALL =~ ^(layer|resize)$ ]]
+  export GE_TEST_VSYNC=1
+fi
 if [[ ${GE_TEST_MASK:-0} == 1 ]]; then
   if [[ $layer != 1 || $size == small ]]; then
     echo 'GE_TEST_MASK=1 requires a monitor or 4k layer test' >&2
@@ -43,7 +53,11 @@ def field(data):
 Path('xvfb.auth').write_bytes(b'\xff\xff'+field(b'')*2+field(b'MIT-MAGIC-COOKIE-1')+field(token_bytes(16)))
 PY
 # The temporary process must match the same executable check as the Steam game.
-x86_64-w64-mingw32-g++ -std=c++17 -static -mwindows -O2 "$tests/plugin.cpp" -o gogh.exe -ld3d11 -ldxgi -luuid -lgdi32
+if [[ ${GE_TEST_DEFAULTS:-0} == 1 ]]; then
+  x86_64-w64-mingw32-g++ -std=c++17 -static -O2 "$tests/wayland-defaults.cpp" -o gogh.exe -ldcomp -ld3d11 -ldxgi -luuid
+else
+  x86_64-w64-mingw32-g++ -std=c++17 -static -mwindows -O2 "$tests/plugin.cpp" -o gogh.exe -ld3d11 -ldxgi -luuid -lgdi32
+fi
 cc -O2 "$tests/wayland-click.c" -o click -lX11 -lXtst
 Xvfb -auth "$XAUTHORITY" -displayfd 3 -screen 0 "$screen" -nolisten tcp -noreset 3>display 2>xvfb.log &
 xpid=$!
@@ -127,12 +141,36 @@ await_focus Background
 export VK_DRIVER_FILES="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.x86_64.json}"
 export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="$work/steam" STEAM_COMPAT_DATA_PATH="$work/prefix" STEAM_COMPAT_INSTALL_PATH="$work"
-export WINE_LAYERED_OVERLAY_ALPHA=1 PROTON_ENABLE_WAYLAND=1 GOGH_SINGLE_LAYER=1 GOGH_WAYLAND_ALPHA_INPUT=1
+# Exercise the same defaults as the recommended Steam launch option.
+export PROTON_ENABLE_WAYLAND=1
 export PROTONFIXES_DISABLE=1 PROTONFIXES_DISABLE_UPSCALERS=1 PYTHONDONTWRITEBYTECODE=1
 export SteamAppId=0 SteamGameId=0 PROTON_LOG=1 PROTON_LOG_DIR="$work" DXVK_LOG_PATH="$work"
 mkdir -p "$STEAM_COMPAT_CLIENT_INSTALL_PATH" "$STEAM_COMPAT_DATA_PATH" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
 unset DXVK_CONFIG DXVK_CONFIG_FILE
-WAYLAND_DEBUG=client timeout 95 "$tool/proton" run "$work/gogh.exe" "Z:${plugin//\//\\}" "Z:${work//\//\\}\\result.log" \
+if [[ ${GE_TEST_DEFAULTS:-0} == 1 ]]; then
+  cp gogh.exe control.exe
+  for mode in default no-input double no-alpha other; do
+    unset WINE_LAYERED_OVERLAY_ALPHA GOGH_SINGLE_LAYER GOGH_WAYLAND_ALPHA_INPUT GOGH_WAYLAND_DAMAGE
+    exe=gogh
+    case "$mode" in
+      no-input) export GOGH_WAYLAND_ALPHA_INPUT=0 ;;
+      double) export GOGH_SINGLE_LAYER=0 ;;
+      no-alpha) export WINE_LAYERED_OVERLAY_ALPHA=0 ;;
+      other) exe=control ;;
+    esac
+    timeout -k 5 60 "$tool/proton" run "$work/$exe.exe" "$mode" >"$mode.log" 2>&1
+    mv "${exe}_d3d11.log" "$mode-d3d11.log"
+    grep -Fq 'Presenter: Actual swapchain properties' "$mode-d3d11.log"
+    if grep -Fq 'Layered overlay: compositeAlpha' "$mode-d3d11.log"; then
+      [[ $mode != other && $mode != no-alpha ]]
+    else
+      [[ $mode == other || $mode == no-alpha ]]
+    fi
+    echo "Wayland defaults passed ($mode)"
+  done
+  exit 0
+fi
+WAYLAND_DEBUG=client timeout -k 5 95 "$tool/proton" run "$work/gogh.exe" "Z:${plugin//\//\\}" "Z:${work//\//\\}\\result.log" \
   1000 alpha "Z:${uni//\//\\}" "${size/4k/monitor}" "$layer" >plugin.log 2>&1 &
 game=$!
 await_log() {
@@ -171,7 +209,23 @@ check_restored() {
 }
 colors=(red green)
 speeds=(fast slow)
+# Only a real layer without an explicit focus-loss override mirrors hover.
+check_focus() {
+  if [[ $layer == 1 && ${WAYLANDDRV_FOCUS_LOSS:-1} != 0 ]]; then
+    await_log "focus $pass $1 $2"
+    await_focus Background
+  fi
+}
 for pass in 0 1; do
+  if [[ -n ${GE_TEST_ROOM:-} ]]; then
+    await_log "room $pass resized .* gap=0"
+    roomid=$(niri msg -j windows | jq -er '.[] | select(.title=="Simulated Unity main") | .id')
+    bgid=$(niri msg -j windows | jq -er '.[] | select(.title=="Background") | .id')
+    niri msg action focus-window --id "$bgid"
+    await_log "room $pass inactive .* gap=0"
+    niri msg action focus-window --id "$roomid"
+    await_log "room $pass refocused .* gap=0"
+  fi
   for phase in 0 1; do
     await_log "ready $pass $phase"
     if [[ $layer == 0 ]]; then
@@ -198,16 +252,22 @@ for pass in 0 1; do
       fi
     fi
     sleep .15
+    if (( phase == 0 )); then check_focus initial background; fi
     # Enter the visible region before leaving it. A confined pointer
     # would stay on the character instead of reaching the lower window.
     ./click "$((80 + 160 * phase))" "${colors[pass]}" hover
     if (( phase == 0 )); then
       await_log "menu ready $pass"
+      check_focus avatar foreground
       ./click 80 "${colors[pass]}" menu
       await_log "menu entered $pass"
+      check_focus menu foreground
       ./click 240 background hover
       await_log "menu closed $pass"
+      check_focus closed background
       ./click 80 background menu
+    else
+      check_focus released foreground
     fi
     if (( pass == 1 )); then
       # The transparent notch is inside the bounding box of the character.
@@ -215,6 +275,7 @@ for pass in 0 1; do
     fi
     ./click "$((240 - 160 * phase))" background
     await_focus Background
+    if (( phase == 1 )); then check_focus released background; fi
     if (( pass == 1 && phase == 0 )); then
       niri msg action focus-workspace 2
       sleep .25
@@ -228,7 +289,15 @@ for pass in 0 1; do
       fi
     fi
     if (( phase == 0 )); then
-      ./click 80 "${colors[pass]}" "${speeds[pass]}"
+      if [[ -n ${GE_TEST_HANDLE:-} && $pass == 1 ]]; then
+        ./click 80 green hover
+        await_log "handle ready"
+        ./click 80 background gap
+        ./click 80 green handle
+        await_log "handle entered"
+      else
+        ./click 80 "${colors[pass]}" "${speeds[pass]}"
+      fi
       if [[ $layer != 0 && $pass == 1 ]]; then
         ./click 240 green hover
         niri msg action focus-workspace 1
@@ -250,6 +319,27 @@ cmp "$tool/files/lib/wine/x86_64-windows/dcomp.dll" "$work/prefix/pfx/drive_c/wi
 cmp "$tool/files/lib/wine/dxvk/x86_64-windows/dxgi.dll" "$work/prefix/pfx/drive_c/windows/system32/dxgi.dll"
 cmp "$tool/files/lib/wine/dxvk/x86_64-windows/d3d11.dll" "$work/prefix/pfx/drive_c/windows/system32/d3d11.dll"
 grep -Fq 'winewayland.drv' steam-0.log
+grep -Fq 'Layered overlay: compositeAlpha' gogh_d3d11.log
+if [[ ${GOGH_WAYLAND_DAMAGE:-1} == 0 ]] && grep -Fq 'Gogh: incremental present hint' gogh_d3d11.log; then
+  echo 'Unexpected incremental hint with GOGH_WAYLAND_DAMAGE=0' >&2
+  exit 1
+fi
+if [[ ${GE_TEST_VSYNC:-0} == 1 ]]; then
+  grep -Eq 'Present mode: +VK_PRESENT_MODE_FIFO_KHR' gogh_d3d11.log
+  if grep -Eq '[Pp]resent mode: +VK_PRESENT_MODE_(IMMEDIATE|MAILBOX)' gogh_d3d11.log; then
+    echo 'VSync test switched to an unsynchronized present interval' >&2
+    exit 1
+  fi
+fi
+if [[ -n ${GE_TEST_STALL:-} ]]; then
+  grep -Fq "test: withholding first $GE_TEST_STALL attachment" steam-0.log
+  grep -Eq 'wp_fifo_v1[#@][0-9]+\.wait_barrier' steam-0.log
+  [[ $(grep -Fc 'Gogh: acquire stalled' gogh_d3d11.log) == 1 ]]
+  echo 'FIFO recovered from an unmapped Wayland client'
+elif grep -Fq 'Gogh: acquire stalled' gogh_d3d11.log; then
+  echo 'Unexpected presentation recovery during normal operation' >&2
+  exit 1
+fi
 if [[ ${GE_TEST_CPU_FALLBACK:-0} == 1 ]]; then
   # Exercise a tool assembled with GE's unmodified D3D11 presenter.
   grep -Fq '(CPU fallback)' gogh_dxgi.log
@@ -265,13 +355,13 @@ fi
 if [[ -n ${GE_TEST_MASK:-} ]]; then
   [[ $(grep -c '^mask .* OK' result.log) == 2 ]]
   grep -q '^two companion masks OK' result.log
-  if [[ ${GOGH_WAYLAND_DAMAGE:-0} != 1 ]]; then
+  if [[ ${GOGH_WAYLAND_DAMAGE:-1} == 0 ]]; then
     grep -q '^all corners occupied' result.log
     grep -q '^menu closed 0' result.log
   fi
 fi
-# Opt in only on a WSI that forwards incremental presents to Wayland.
-if [[ -n ${GE_TEST_MASK:-} && ${GOGH_WAYLAND_DAMAGE:-0} == 1 && ${GE_TEST_CPU_FALLBACK:-0} != 1 ]]; then
+# Use a WSI that forwards incremental presents or set GOGH_WAYLAND_DAMAGE=0.
+if [[ -n ${GE_TEST_MASK:-} && ${GOGH_WAYLAND_DAMAGE:-1} != 0 && ${GE_TEST_CPU_FALLBACK:-0} != 1 ]]; then
   grep -Fq 'Gogh: incremental present hint' gogh_d3d11.log
   python3 - steam-0.log <<'PY'
 import re, sys
@@ -321,10 +411,13 @@ fi
 # Focus alone cannot demonstrate click-through when the overlay never takes it.
 [[ $(grep -Ec 'wl_pointer.*\.button\(.*, 272, 1\)' background.log) == 6 ]]
 python3 - <<'PY'
+import os
 from pathlib import Path
 log = Path("result.log").read_text().splitlines()
 hits = [tuple(map(int, s.split()[1:])) for s in log if s.startswith("click ")]
 expected = [(80,120), (240,120)] * 2
+if os.environ.get("GE_TEST_HANDLE"):
+    expected[2] = (80,24)
 if len(hits) != 4 or any(abs(x-a)>2 or abs(y-b)>2 for (x,y),(a,b) in zip(hits,expected)):
     raise SystemExit(f"Expected {expected}, got {hits}")
 releases = [s.split() for s in log if s.startswith("released ")]

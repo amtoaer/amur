@@ -1,6 +1,6 @@
 pkgname=proton-ge-gogh
 pkgver=11.19
-pkgrel=13
+pkgrel=18
 pkgdesc='GE-Proton with Wine Wayland layer-shell, DComp and DXVK DXGI for gogh'
 arch=(x86_64)
 url='https://github.com/GloriousEggroll/proton-ge-custom'
@@ -45,7 +45,11 @@ source=("$_dist.tar.gz::$url/releases/download/$_tag/$_dist.tar.gz"
         0006-dxvk-gogh-gpu-mask.patch
         0007-dxvk-gogh-alpha-input.patch
         0008-dxvk-gogh-incremental-present.patch
-        0009-wine-gogh-input-commit.patch)
+        0009-wine-gogh-input-commit.patch
+        0010-dxvk-gogh-wayland-recovery.patch
+        0011-wine-gogh-fresh-vulkan-surface.patch
+        0012-wine-gogh-room-layout.patch
+        0013-wine-gogh-hover-gap.patch)
 noextract=("proton-ge-custom-$_tag.tar.gz")
 sha256sums=(
   '84f8a906b3bf0597489050ddc709f205ba13668debeb412e26c921675b877f9f'
@@ -61,12 +65,16 @@ sha256sums=(
   '38aecfef95dde5102d27da3646f2c8313c2a6b65c311e5c786daa7cec7d42fa3'
   '8a31dbe8ca55d3ec382c17a322b2b966d88675fd7ecadcb42860a5cec3b7e2fa'
   'a19b8686bd2797ebfce0f6c57b1e3ee6c1f1f4b0f0adbf8623b5e88e065b6f21'
-  'aa90877bdc924699a5f3e5be0bcd12f95bc7f276e79c5f9bea9fd5e0c39963d4'
-  'fa3dcd6a1b4ca3dfdea9ec859a3ffbffedf4eaaf8bd83f14594b0d1fe82991e0'
+  '3fdafd9378ac2969d8f72dab1585c7a84ad9b4f816dcab6073bfc6f76e59fbb3'
+  'fb6c62474463086805d64c90dc2f489347f83fd041a46d2366f43a9116e63009'
   'ef0a3e3e5788515ab69834bfdc024dc2922b5ecc30288b5b8d05707df936d116'
-  'c9ad03279f2fc2fef198bc152e7cddb1aa3f28304dfb3ae96731f58e5915cb9e'
-  '635e759bb9ffd955cd0606c2509bdc795bc8365156bef7984dc5f01efef90d04'
+  'c7af673ce864b6d142e19ecd8717471f849b65e90c6b8b8982d2d7329f8b47c7'
+  '710913fd83c07e9745eea6d6abcaa24bc467cafb6d08ecd0baf7bc49d39bb33d'
   'f9054bfaf9ccb7cec3d195da04d653ff088df6bdfbb3e5cfa26319a2fd6ab73a'
+  '45f1813ba24c5a17bdc74e65f83fd688c21f630e176cc96af72835f34de89215'
+  'cb5ecd76d34adf41efd73df81773e620abe68b2533f7bfb7fb57a8c76ee0775d'
+  'f40648f34482c41eac388dce6ea4ec60433e49acfa3284cf6420709138826508'
+  'ede99114e91ed8d3b3d8e5f63ca0e7f5efec9bfcfcc09a88afe38fc827d5039e'
 )
 
 prepare() {

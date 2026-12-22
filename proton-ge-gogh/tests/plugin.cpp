@@ -11,8 +11,13 @@
 
 static int clicks, centerX;
 static bool dragging, captureDrag, mouseLeft;
+static bool appActive, lostDuringDrag;
 static LRESULT CALLBACK mouseProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-  if (msg == WM_MOUSELEAVE) {
+  if (msg == WM_ACTIVATEAPP) {
+    appActive = wp != 0;
+    if (!appActive && dragging)
+      lostDuringDrag = true;
+  } else if (msg == WM_MOUSELEAVE) {
     mouseLeft = true;
   } else if (msg == WM_LBUTTONDOWN) {
     printf("click %d %d\n", LOWORD(lp), HIWORD(lp));
@@ -40,8 +45,53 @@ static void pump() {
   }
 }
 
+// LayoutSubAvatars reads the decorated client's screen coordinates before
+// expanding the window or creating a DComp target. Repeat after refocusing.
+static bool checkRoom(HWND hwnd, int pass) {
+  const LONG original = GetWindowLongW(hwnd, GWL_STYLE);
+  const UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE;
+  const bool large = GetSystemMetrics(SM_CXSCREEN) == 3840;
+  const int width = large ? 2026 : 560, height = large ? 1268 : 348;
+  SetWindowLongW(hwnd, GWL_STYLE, (original & ~WS_POPUP) | WS_OVERLAPPEDWINDOW);
+  if (!SetWindowPos(hwnd, nullptr, 0, 0, 480, 320, flags | SWP_FRAMECHANGED))
+    return false;
+  for (int i = 0; i < 15; ++i) {
+    pump();
+    Sleep(10);
+  }
+  RECT window, client;
+  if (!GetWindowRect(hwnd, &window) || !GetClientRect(hwnd, &client) ||
+      !SetWindowPos(hwnd, nullptr, 0, 0, width + window.right - window.left - client.right,
+                    height + window.bottom - window.top - client.bottom, flags))
+    return false;
+  for (const char *stage : {"resized", "inactive", "refocused"}) {
+    bool active = strcmp(stage, "inactive") != 0;
+    for (int i = 0, stable = 0; stable < 10; ++i) {
+      if (i >= 500)
+        return false;
+      pump();
+      stable = (GetForegroundWindow() == hwnd) == active ? stable + 1 : 0;
+      Sleep(10);
+    }
+    POINT origin{};
+    MONITORINFO info{sizeof(info)};
+    if (!GetClientRect(hwnd, &client) || !ClientToScreen(hwnd, &origin) ||
+        !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info))
+      return false;
+    LONG gap = info.rcWork.bottom - origin.y - client.bottom;
+    printf("room %d %s %ldx%ld origin=%ld,%ld gap=%ld\n", pass, stage,
+           client.right, client.bottom, origin.x, origin.y, gap);
+    if (gap || abs(client.right - width) > 2 || abs(client.bottom - height) > 2 ||
+        GetPropW(hwnd, L"AMUR.gogh.alpha.target"))
+      return false;
+  }
+  SetWindowLongW(hwnd, GWL_STYLE, original);
+  return SetWindowPos(hwnd, nullptr, 0, 0, 320, 240, flags | SWP_FRAMECHANGED);
+}
+
 static IDXGISwapChain *chain;
 static ID3D11Device *dev;
+static UINT syncInterval;
 
 // Allow the asynchronous mask to arrive and submit at least two copies
 // of each frame so damage can settle after the previous frame's bounds.
@@ -62,7 +112,7 @@ static bool waitForMask(HWND hwnd, ID3D11DeviceContext *ctx, int w, const std::v
     tex->Release();
     render(0);
     syncWindow();
-    if (FAILED(chain->Present(0, 0)))
+    if (FAILED(chain->Present(syncInterval, 0)))
       break;
     Sleep(20);
   }
@@ -175,6 +225,9 @@ int main(int argc, char **argv) {
   const bool alpha = argc >= 5 && !strcmp(argv[4], "alpha");
   const bool monitor = alpha && argc >= 7 && !strcmp(argv[6], "monitor");
   const bool layer = alpha && argc >= 8 && !strcmp(argv[7], "1");
+  const char *vsync = getenv("GE_TEST_VSYNC");
+  syncInterval = alpha && vsync && !strcmp(vsync, "1") ? 1 : 0;
+  const char *stall = getenv("GE_TEST_STALL");
   if (argc < 2)
     return 2;
   HMODULE mod = LoadLibraryA(argv[1]);
@@ -221,7 +274,7 @@ int main(int argc, char **argv) {
   }
   const bool verify = layer && monitor && getenv("GE_TEST_MASK");
   const char *damage = getenv("GOGH_WAYLAND_DAMAGE");
-  const bool coverCorners = verify && (!damage || strcmp(damage, "1"));
+  const bool coverCorners = verify && damage && !strcmp(damage, "0");
   // Match the game's 3839-wide canvas at 4K. At 1280, leave a final
   // group of two valid bytes and two padding bytes in each mask row.
   const int screenWidth = GetSystemMetrics(SM_CXSCREEN);
@@ -230,6 +283,10 @@ int main(int argc, char **argv) {
   const int height = monitor ? GetSystemMetrics(SM_CYSCREEN) - (verify ? 3 : 0) : 240;
   DXGI_SWAP_CHAIN_DESC desc = {};
   desc.BufferDesc = {UINT(width), UINT(height), {0, 1}, DXGI_FORMAT_R8G8B8A8_UNORM};
+  if (monitor && syncInterval) {
+    desc.BufferDesc.Width = 320;
+    desc.BufferDesc.Height = 240;
+  }
   desc.SampleDesc.Count = 1;
   desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
   desc.BufferCount = 2;
@@ -245,6 +302,13 @@ int main(int argc, char **argv) {
   auto render = DC_GetRenderEventFunc();
   std::vector<UINT> pixels(width * height);
   for (int pass = 0; pass < 2; pass++) {
+    // The game already has a presenting window when DComp switches its role.
+    if (syncInterval) {
+      pump();
+      CHECK(chain->Present(syncInterval, 0));
+    }
+    if (monitor && getenv("GE_TEST_ROOM") && !checkRoom(hwnd, pass))
+      return 25;
     // A nonzero toplevel origin must not move the companion's canvas.
     const int x0 = layer && pass ? 35 : 0, y0 = layer && pass ? 60 : 0;
     // Exercise both an unshaped window and a pre-existing window region.
@@ -258,6 +322,20 @@ int main(int argc, char **argv) {
       }
       if (!SetWindowPos(hwnd, nullptr, x0, y0, width, height, SWP_NOZORDER | SWP_NOACTIVATE))
         return 14;
+      if (syncInterval) {
+        CHECK(chain->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0));
+        // Exhaust a stalled FIFO and require recovery before entering DComp.
+        int frames = !pass && stall && !strcmp(stall, "resize") ? 16 : 1;
+        for (int n = 0; n < frames; ++n) {
+          pump();
+          HRESULT status = chain->Present(syncInterval, 0);
+          if (FAILED(status) || (frames > 1 && n == frames - 1 && status != S_OK)) {
+            printf("resize frame %d hr=%#lx\n", n, status);
+            return 23;
+          }
+          Sleep(17);
+        }
+      }
       for (int i = 0; i < 10; i++) {
         pump();
         Sleep(15);
@@ -277,6 +355,7 @@ int main(int argc, char **argv) {
         return 22;
     }
     int ready = -1;
+    std::string lastFocus;
     clicks = 0;
     centerX = 80;
     // Exercise both Wayland's implicit grab and Win32 mouse capture.
@@ -285,6 +364,8 @@ int main(int argc, char **argv) {
     // sampled by the drag test intact and cut a notch between two of them.
     const bool notch = alpha && pass != 0;
     bool menu = false, menuReady = false, menuEntered = false, menuClosed = false;
+    const bool testHandle = notch && getenv("GE_TEST_HANDLE");
+    bool handle = false, handleReady = false, handleEntered = false;
     for (int i = 0; i < count; i++) {
       if (!alpha && i == count / 2)
         SetWindowPos(hwnd, nullptr, 100, 120, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
@@ -317,7 +398,7 @@ int main(int argc, char **argv) {
           printf("ready %d %d\n", pass, ready);
         }
         // Like the companion, poll the Win32 cursor even without motion
-        // messages. The menu must go away before any click or focus change.
+        // messages. The menu must go away without a click.
         if (ready == 0 && !clicks && !menuClosed) {
           POINT pos;
           if (!GetCursorPos(&pos) || !ScreenToClient(hwnd, &pos))
@@ -350,6 +431,51 @@ int main(int argc, char **argv) {
             printf("menu closed %d\n", pass);
           }
         }
+        // The roommate handle only exists while the pointer is over the
+        // group or the handle itself. Leave a transparent gap above the group.
+        if (testHandle && menuClosed && !clicks) {
+          POINT pos;
+          if (!GetCursorPos(&pos) || !ScreenToClient(hwnd, &pos))
+            return 18;
+          handle = PtInRegion(region, pos.x, pos.y);
+          if (handleReady && !handle) {
+            printf("handle disappeared before press\n");
+            return 26;
+          }
+          if (handle && PtInRegion(region, 80, 24)) {
+            if (PtInRegion(region, 80, 48))
+              return 27;
+            if (!handleReady) {
+              handleReady = true;
+              printf("handle ready\n");
+            }
+            if (!handleEntered && pos.y < 40) {
+              handleEntered = true;
+              printf("handle entered\n");
+            }
+          }
+        }
+        // An inactive layer must become active on hover alone. Check the
+        // application's notification as well as Wine's actual focus.
+        if (layer && ready >= 0 && clicks < 2) {
+          bool active = GetForegroundWindow() == hwnd;
+          std::string current = "initial";
+          if (clicks)
+            current = dragging ? "drag" : "released";
+          else if (menuClosed)
+            current = "closed";
+          else if (menuEntered)
+            current = "menu";
+          else if (menu)
+            current = "avatar";
+          current += active ? " foreground" : " background";
+          if (current != lastFocus && appActive == active && (GetFocus() == hwnd) == active) {
+            printf("focus %d %s\n", pass, current.c_str());
+            lastFocus = current;
+          }
+          if (lostDuringDrag)
+            return 24;
+        }
         DeleteObject(region);
         if (ready == 2)
           break;
@@ -370,6 +496,9 @@ int main(int argc, char **argv) {
         if (menu)
           for (int y = 192; y < 224; ++y)
             std::fill_n(pixels.begin() + y * width + 48, 64, pass ? 0xff00ff00 : 0xff0000ff);
+        if (handle && !clicks)
+          for (int y = 8; y < 40; y++)
+            std::fill_n(pixels.begin() + y * width + 48, 64, 0xff00ff00);
         const int left = alpha ? centerX - 48 : 80;
         for (int y = 60; y < 180; y++)
           for (int x = left; x < left + (alpha ? 96 : 160); x++) {
@@ -390,7 +519,7 @@ int main(int argc, char **argv) {
                DC_HasPresented());
       if (FAILED(DC_GetLastResult()) || (i > 5 && !DC_HasPresented()))
         return 6;
-      CHECK(chain->Present(0, 0));
+      CHECK(chain->Present(syncInterval, 0));
       Sleep(20);
     }
     DC_Stop();
@@ -411,9 +540,11 @@ int main(int argc, char **argv) {
       }
       DeleteObject(region);
       DeleteObject(original);
-      if (!restored || GetPropW(hwnd, L"AMUR.gogh.layer"))
+      if (!restored || GetPropW(hwnd, L"AMUR.gogh.layer") || GetPropW(hwnd, L"AMUR.gogh.pointer"))
         return 12;
       setThrough(FALSE);
+      if (syncInterval)
+        CHECK(chain->Present(syncInterval, 0));
       printf("restored %d\n", pass);
       // Let the harness observe the remapped toplevel before destroying it.
       const std::string ack = std::string(argv[2]) + ".mapped-" + std::to_string(pass);

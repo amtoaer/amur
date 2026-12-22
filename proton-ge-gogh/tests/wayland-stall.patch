@@ -1,0 +1,40 @@
+Test fixture for the nested niri FIFO test. Apply only to an isolated
+driver build. Leave one Vulkan client unmapped until DXVK replaces it.
+Do not change the Vulkan driver or synthesize any return values.
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index ff188a8..d0c3f88 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -6259,6 +6259,19 @@ static void wayland_client_surface_attach_info(struct wayland_client_surface *cl
+         if (toplevel_data) wayland_win_data_release(toplevel_data);
+         return wayland_client_surface_attach(client, NULL);
+     }
++    if (process_wayland.wp_fifo_manager_v1_id && !client->wl_subsurface)
++    {
++        static LONG injected;
++        const char *stall = getenv("GE_TEST_STALL");
++
++        if (stall && !strcmp(stall, surface->layer_companion ? "layer" : "resize") &&
++            !InterlockedCompareExchange(&injected, TRUE, FALSE))
++        {
++            ERR("test: withholding first %s attachment\n", stall);
++            client->test_unmapped = TRUE;
++        }
++        if (client->test_unmapped) goto done;
++    }
+     /* The compositor minimizes the whole surface tree. Preserve an existing
+      * renderer's role, geometry and stacking so restoring the toplevel can
+      * deliver its pending WSI frame callbacks without waiting for the app's
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 4039666..adebac5 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -462,6 +462,7 @@ struct wayland_client_surface
+     struct list hwnd_entry;
+     HWND toplevel;
+     HANDLE throttle;
++    BOOL test_unmapped;
+     LONG attachment_generation;
+     RECT viewport_rect;
+     struct wl_callback *wl_callback;

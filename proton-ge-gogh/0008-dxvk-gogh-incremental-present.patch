@@ -1,12 +1,12 @@
 Subject: [PATCH] d3d11: optionally hint the union of gogh's previous and current bounds
 
 Use bit 1 of the input-mask byte to cover every nonzero RGBA channel.
-Enable only on request and with incremental present support. Do not
+Default on when supported unless GOGH_WAYLAND_DAMAGE=0. Do not
 change application rendering or DXGI Present1 semantics. This patch can
 be omitted independently of the input path.
 
 diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
-index 327bc77..1212938 100644
+index 327bc77..663fab9 100644
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
 @@ -1,6 +1,7 @@
@@ -106,13 +106,14 @@ index 327bc77..1212938 100644
    HRESULT STDMETHODCALLTYPE D3D11SwapChain::QueueAlphaMask(ID3D11Texture2D* staging, BOOL* incremental) {
      if (!staging || !incremental || m_backBuffers.empty())
        return E_INVALIDARG;
-@@ -189,7 +272,16 @@ namespace dxvk {
+@@ -189,7 +272,17 @@ namespace dxvk {
          context->readGoghAlpha(pipeline, image, buffer, pitch);
        });
        ctx->TrackTextureSequenceNumber(dst, 0);
 -      *incremental = FALSE;
 +
-+      static const bool requested = env::getEnvVar("GOGH_WAYLAND_DAMAGE") == "1";
++      // DXGI calls this only for the active, DComp-marked gogh window.
++      static const bool requested = env::getEnvVar("GOGH_WAYLAND_DAMAGE") != "0";
 +      *incremental = requested && m_device->features().khrIncrementalPresent
 +        && (!m_hud || m_hud->empty());
 +      if (*incremental) {
@@ -124,7 +125,7 @@ index 327bc77..1212938 100644
        return S_OK;
      } catch (const DxvkError& e) {
        Logger::warn(e.message());
-@@ -316,6 +408,9 @@ namespace dxvk {
+@@ -316,6 +409,9 @@ namespace dxvk {
        return status == VK_SUCCESS ? S_OK : DXGI_STATUS_OCCLUDED;
      }
 
@@ -134,7 +135,7 @@ index 327bc77..1212938 100644
      if (hr != S_OK) {
        SyncFrameLatency();
        return hr;
-@@ -328,6 +423,9 @@ namespace dxvk {
+@@ -328,6 +424,9 @@ namespace dxvk {
        hr = E_FAIL;
      }
 
@@ -144,7 +145,7 @@ index 327bc77..1212938 100644
      // Ensure to synchronize and release the frame latency semaphore
      // even if presentation failed with STATUS_OCCLUDED, or otherwise
      // applications using the semaphore may deadlock. This works because
-@@ -531,6 +629,11 @@ namespace dxvk {
+@@ -531,6 +630,11 @@ namespace dxvk {
 
      DirtyRectList dirtyRects;
 
@@ -156,7 +157,7 @@ index 327bc77..1212938 100644
      if (incrementalPresent) {
        CompositeIncrementalPresent(immediateContext, pPresentParameters);
 
-@@ -580,11 +683,12 @@ namespace dxvk {
+@@ -580,11 +684,12 @@ namespace dxvk {
        cColorSpace     = m_colorSpace,
        cFrameId        = m_frameId,
        cLatencyFrameId = latencyFrameId,
@@ -170,7 +171,7 @@ index 327bc77..1212938 100644
        if (cHud)
          cHud->update(*cPresenter);
 
-@@ -608,6 +712,8 @@ namespace dxvk {
+@@ -608,6 +713,8 @@ namespace dxvk {
        ctx->synchronizeWsi(cSync);
        ctx->flushCommandList(nullptr, 0u);
 

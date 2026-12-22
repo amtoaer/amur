@@ -4,7 +4,7 @@ Leave the composition chain unbound in this case. GOGH_SINGLE_LAYER=0
 restores the two-window path for diagnosing regressions.
 
 On native Wayland, mark the paired Unity window with a fresh activation
-ID only when alpha input is enabled. Remove the matching ID on release
+ID unless GOGH_WAYLAND_ALPHA_INPUT=0. Remove the matching ID on release
 and wake the window thread so DXGI can restore the original region.
 
 diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
@@ -35,10 +35,10 @@ index 5b8f2be..0fb13ae 100644
          if (!visual->content) continue;
          hr = IUnknown_QueryInterface(visual->content, &IID_IDXGISwapChain1, (void **)&chain);
 diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
-index 872dfce..b1a60a4 100644
+index 872dfce..87abb7f 100644
 --- a/dlls/dcomp/target.c
 +++ b/dlls/dcomp/target.c
-@@ -29,6 +29,61 @@ WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
+@@ -29,6 +29,71 @@ WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
  static const WCHAR *wine_window_topmost_composed = L"wine_window_topmost_composed";
  static const WCHAR *wine_window_non_topmost_composed = L"wine_window_non_topmost_composed";
 
@@ -76,12 +76,22 @@ index 872dfce..b1a60a4 100644
 +    return CallWindowProcW(proc, hwnd, message, wparam, lparam);
 +}
 +
++/* The DComp entry points already restrict this code to gogh.exe.
++ * Default to a single transparent Unity window only on native Wayland. */
++static BOOL overlay_enabled(void)
++{
++    WCHAR value[2];
++    DWORD len = GetEnvironmentVariableW(L"WINE_LAYERED_OVERLAY_ALPHA", value, 2);
++
++    if (!len) return GetModuleHandleW(L"winewayland.drv") != NULL;
++    return len == 1 && value[0] == '1';
++}
++
 +static BOOL use_unity_window(HWND hwnd)
 +{
 +    WCHAR name[64], enabled[2];
 +    WNDPROC proc;
-+    if (GetEnvironmentVariableW(L"WINE_LAYERED_OVERLAY_ALPHA", enabled, 2) != 1 || enabled[0] != '1')
-+        return FALSE;
++    if (!overlay_enabled()) return FALSE;
 +    if (GetEnvironmentVariableW(L"GOGH_SINGLE_LAYER", enabled, 2) == 1 && enabled[0] == '0')
 +        return FALSE;
 +    if (!GetClassNameW(hwnd, name, 64) || lstrcmpW(name, L"ChambrDesktopCompositionWindow"))
@@ -100,7 +110,7 @@ index 872dfce..b1a60a4 100644
  static HRESULT STDMETHODCALLTYPE target_QueryInterface(IDCompositionTarget *iface, REFIID iid, void **out)
  {
      TRACE("iface %p, iid %s, out %p!\n", iface, debugstr_guid(iid), out);
-@@ -69,6 +124,16 @@ static ULONG STDMETHODCALLTYPE target_Release(IDCompositionTarget *iface)
+@@ -69,6 +134,16 @@ static ULONG STDMETHODCALLTYPE target_Release(IDCompositionTarget *iface)
 
          prop = target->topmost ? wine_window_topmost_composed : wine_window_non_topmost_composed;
          RemovePropW(target->hwnd, prop);
@@ -117,7 +127,7 @@ index 872dfce..b1a60a4 100644
 
          EnterCriticalSection(&device->cs);
          list_remove(&target->entry);
-@@ -160,6 +225,13 @@ HRESULT create_target(struct composition_device *device, HWND hwnd, BOOL topmost
+@@ -160,6 +235,13 @@ HRESULT create_target(struct composition_device *device, HWND hwnd, BOOL topmost
      target->IDCompositionTarget_iface.lpVtbl = &target_vtbl;
      target->ref = 1;
      target->hwnd = hwnd;
@@ -125,7 +135,7 @@ index 872dfce..b1a60a4 100644
 +    if (target->unity_only && GetModuleHandleW(L"winewayland.drv"))
 +    {
 +        WCHAR enabled[2];
-+        if (GetEnvironmentVariableW(L"GOGH_WAYLAND_ALPHA_INPUT", enabled, 2) == 1 && enabled[0] == '1')
++        if (GetEnvironmentVariableW(L"GOGH_WAYLAND_ALPHA_INPUT", enabled, 2) != 1 || enabled[0] != '0')
 +            EnumWindows(mark_unity_window, (LPARAM)target);
 +    }
      target->topmost = topmost;

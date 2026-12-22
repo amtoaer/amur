@@ -6,13 +6,17 @@ window state and drag handling. Only inset a monitor-sized companion
 when Wine did not give it a layer role. Invalidate samples on resize.
 A presenter may independently request a mask for every frame.
 
+On a real companion layer, mirror pointer focus to the Wine foreground
+on the window thread, with a grace period for gaps in the hover UI.
+
 diff --git a/src/dxgi/dxgi_gogh.cpp b/src/dxgi/dxgi_gogh.cpp
 new file mode 100644
-index 0000000..f824b57
+index 0000000..2b45a27
 --- /dev/null
 +++ b/src/dxgi/dxgi_gogh.cpp
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,522 @@
 +#include "dxgi_gogh.h"
++#include "../util/util_env.h"
 +
 +#include <commctrl.h>
 +#include <algorithm>
@@ -22,6 +26,7 @@ index 0000000..f824b57
 +namespace dxvk {
 +  namespace {
 +    constexpr WCHAR layerProp[] = L"AMUR.gogh.layer";
++    constexpr WCHAR pointerProp[] = L"AMUR.gogh.pointer";
 +    constexpr WCHAR targetProp[] = L"AMUR.gogh.alpha.target";
 +    constexpr UINT maxRects = 4096;
 +
@@ -51,13 +56,51 @@ index 0000000..f824b57
 +      bool transparent = false;
 +      bool applied = false;
 +      bool pressed = false;
++      UINT_PTR leaveTimer = 0;
 +      Mask latest;
 +    };
 +
 +    // Only Unity's window thread accesses this state.
 +    WindowState unity;
 +
++    void cancelLeave(HWND window, WindowState& state) {
++      if (state.leaveTimer) {
++        KillTimer(window, state.leaveTimer);
++        state.leaveTimer = 0;
++      }
++    }
++
++    // Only change Wine's foreground on the window thread. The layer never
++    // requests host keyboard focus. A gap between the avatar and its menu
++    // should not send a pair of activation changes to Unity.
++    void syncForeground(HWND window, WindowState& state, bool expired = false) {
++      static const bool enabled = env::getEnvVar("WAYLANDDRV_FOCUS_LOSS") != "0";
++      if (!enabled || !state.applied || state.pressed || !GetPropW(window, layerProp)
++       || GetPropW(window, targetProp) != state.latest.target || GetCapture()) {
++        cancelLeave(window, state);
++        return;
++      }
++
++      HWND foreground = GetForegroundWindow();
++      bool inside = GetPropW(window, pointerProp) == state.latest.target;
++      if (inside || foreground != window || expired)
++        cancelLeave(window, state);
++
++      if (inside) {
++        // Never take over from a dialog or a different Wine application.
++        if ((!foreground || foreground == GetDesktopWindow())
++         && IsWindowVisible(window) && IsWindowEnabled(window) && !IsIconic(window))
++          SetForegroundWindow(window);
++      } else if (foreground == window) {
++        if (expired)
++          SetForegroundWindow(GetDesktopWindow());
++        else if (!state.leaveTimer)
++          state.leaveTimer = SetTimer(window, reinterpret_cast<UINT_PTR>(&state), 250, nullptr);
++      }
++    }
++
 +    void restore(HWND window, WindowState& state) {
++      cancelLeave(window, state);
 +      if (state.applied) {
 +        state.applied = false;
 +        if (SetWindowRgn(window, state.original, FALSE))
@@ -193,6 +236,15 @@ index 0000000..f824b57
 +
 +    LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp,
 +                                UINT_PTR id, DWORD_PTR) {
++      if (msg == WM_TIMER && unity.leaveTimer && wp == unity.leaveTimer) {
++        syncForeground(window, unity, true);
++        return 0;
++      }
++
++      if (msg == WM_MOUSELEAVE || (msg == WM_MOUSEMOVE && !unity.pressed
++       && (unity.leaveTimer || GetForegroundWindow() != window)))
++        syncForeground(window, unity);
++
 +      // Wine hit-tests the Win32 region even during a Wayland implicit
 +      // grab. A fast drag can leave the last sampled silhouette and lose
 +      // motion and button-up. Drop the shape only for a press on our HWND.
@@ -229,6 +281,7 @@ index 0000000..f824b57
 +        }
 +        auto target = GetPropW(window, targetProp);
 +        if (!target || msg == WM_NCDESTROY) {
++          cancelLeave(window, unity);
 +          RemoveWindowSubclass(window, windowProc, id);
 +          if (msg != WM_NCDESTROY)
 +            restore(window, unity);
@@ -241,6 +294,8 @@ index 0000000..f824b57
 +          recipient = nullptr;
 +        } else if (target == mask.target) {
 +          if (mask.width && keepWindowed(window)) {
++            if (target != unity.latest.target)
++              cancelLeave(window, unity);
 +            // Keep sampling, but never reshape a moving character. Also
 +            // recover if the button was released outside the window.
 +            if (unity.pressed) {
@@ -250,6 +305,9 @@ index 0000000..f824b57
 +            unity.latest = std::move(mask);
 +            if (!unity.pressed)
 +              apply(window, unity, unity.latest);
++            // Also handle initial mapping outside the avatar, unchanged
++            // masks, and a missed motion while the mouse was grabbed.
++            syncForeground(window, unity);
 +          } else {
 +            restore(window, unity);
 +          }
@@ -510,7 +568,7 @@ index 0000000..dd1668e
 +
 +}
 diff --git a/src/dxgi/dxgi_swapchain.cpp b/src/dxgi/dxgi_swapchain.cpp
-index 429ec50..88c50fa 100644
+index 429ec50..ef85f13 100644
 --- a/src/dxgi/dxgi_swapchain.cpp
 +++ b/src/dxgi/dxgi_swapchain.cpp
 @@ -37,6 +37,9 @@ namespace dxvk {
@@ -518,7 +576,7 @@ index 429ec50..88c50fa 100644
 
      m_frameRateOption = m_factory->GetOptions()->maxFrameRate;
 +    if (hWnd && !m_is_d3d12 && m_factory->GetOptions()->goghComposition
-+     && env::getEnvVar("GOGH_WAYLAND_ALPHA_INPUT") == "1")
++     && GetModuleHandleW(L"winewayland.drv") && env::getEnvVar("GOGH_WAYLAND_ALPHA_INPUT") != "0")
 +      m_goghInput = std::make_unique<GoghInput>();
 
      // Query monitor info form DXVK's DXGI factory, if available

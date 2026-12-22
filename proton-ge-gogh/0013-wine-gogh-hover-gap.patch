@@ -1,0 +1,163 @@
+Subject: [PATCH] winewayland: keep gogh hover alive across transparent gaps
+
+The roommate handle appears above the avatars with no hit pixels between
+them. An immediate synthetic move on wl_pointer.leave hides the handle
+before the pointer can reach it. Delay only this move for 250 ms, matching
+the DXGI foreground grace period. Clear layer focus immediately and keep
+the gap transparent to clicks.
+
+Use the existing dispatcher's poll timeout so a quiet desktop still gets
+a final leave without waiting for another frame. Cancel on any new enter
+and reject expired DComp generations even when Unity reuses the HWND.
+
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index abde292..bad7dc0 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -198,16 +198,31 @@ static void pointer_handle_frame(void *data, struct wl_pointer *wl_pointer);
+ /* The layer has no keyboard focus. Publish the compositor's actual hit
+  * before forwarding mouse input. GetCursorPos alone may be a synthetic
+  * leave point, or the last position from the previous toplevel. */
+-static void gogh_pointer_focus(HWND hwnd, BOOL inside)
++static HANDLE gogh_pointer_focus(HWND hwnd, BOOL inside)
+ {
+     HANDLE target;
+
+-    if (!hwnd || !NtUserGetProp(hwnd, u"AMUR.gogh.layer")) return;
+-    target = NtUserGetProp(hwnd, u"AMUR.gogh.alpha.target");
+-    if (inside && target) NtUserSetProp(hwnd, u"AMUR.gogh.pointer", target);
+-    else NtUserRemoveProp(hwnd, u"AMUR.gogh.pointer");
++    if (!hwnd || !(target = NtUserGetProp(hwnd, u"AMUR.gogh.alpha.target"))) return NULL;
++    if (NtUserGetProp(hwnd, u"AMUR.gogh.layer"))
++    {
++        if (inside) NtUserSetProp(hwnd, u"AMUR.gogh.pointer", target);
++        else NtUserRemoveProp(hwnd, u"AMUR.gogh.pointer");
++    }
++    return target;
+ }
+
++/* Only the process Wayland dispatcher accesses this state. A roommate
++ * handle may be separated from its avatars by a transparent gap. Keep
++ * the last Wine position for DXGI's 250 ms hover grace period, without
++ * extending the hit region or holding on to compositor pointer focus. */
++static struct
++{
++    HWND hwnd;
++    HANDLE target;
++    LONG x, y;
++    UINT64 deadline;
++} gogh_leave;
++
+ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
+                                  uint32_t serial, struct wl_surface *wl_surface,
+                                  wl_fixed_t sx, wl_fixed_t sy)
+@@ -224,6 +239,7 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
+
+     TRACE("hwnd=%p\n", hwnd);
+
++    gogh_leave.hwnd = NULL;
+     pthread_mutex_lock(&pointer->mutex);
+     pointer->focused_hwnd = hwnd;
+     pointer->enter_serial = serial;
+@@ -255,7 +271,6 @@ static void gogh_pointer_leave(HWND hwnd, LONG x, LONG y)
+     BOOL right, bottom;
+     int i;
+
+-    if (!wayland_is_gogh_alpha_target(hwnd)) return;
+     visible = NtUserGetVirtualScreenRect(MDT_RAW_DPI);
+     if (!NtUserGetWindowRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI)) ||
+         !intersect_rect(&visible, &visible, &rect)) return;
+@@ -305,11 +320,29 @@ done:
+     NtGdiDeleteObjectApp(region);
+ }
+
++/* Run after pending enters have been dispatched, before poll. A window
++ * may have left companion mode or started a new session with the same HWND. */
++int wayland_pointer_leave_timeout(BOOL flush)
++{
++    HWND hwnd = gogh_leave.hwnd;
++    UINT64 now;
++
++    if (!hwnd) return -1;
++    now = wayland_time_ms();
++    if (!flush && now < gogh_leave.deadline) return gogh_leave.deadline - now;
++
++    gogh_leave.hwnd = NULL;
++    if (NtUserGetProp(hwnd, u"AMUR.gogh.alpha.target") == gogh_leave.target)
++        gogh_pointer_leave(hwnd, gogh_leave.x, gogh_leave.y);
++    return -1;
++}
++
+ static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
+                                  uint32_t serial, struct wl_surface *wl_surface)
+ {
+     struct wayland_pointer *pointer = &process_wayland.pointer;
+     HWND hwnd;
++    HANDLE target;
+     LONG x, y;
+     BOOL notify;
+
+@@ -328,8 +361,13 @@ static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
+     pointer->enter_serial = 0;
+     pthread_mutex_unlock(&pointer->mutex);
+
+-    gogh_pointer_focus(hwnd, FALSE);
+-    if (notify) gogh_pointer_leave(hwnd, x, y);
++    target = gogh_pointer_focus(hwnd, FALSE);
++    if (!notify || !target) return;
++    gogh_leave.target = target;
++    gogh_leave.hwnd = hwnd;
++    gogh_leave.x = x;
++    gogh_leave.y = y;
++    gogh_leave.deadline = wayland_time_ms() + 250;
+ }
+
+ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
+@@ -683,6 +721,7 @@ void wayland_pointer_deinit(void)
+     struct wayland_pointer *pointer = &process_wayland.pointer;
+     HWND hwnd;
+
++    gogh_leave.hwnd = NULL;
+     pthread_mutex_lock(&pointer->mutex);
+     if (pointer->zwp_confined_pointer_v1)
+     {
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 97d77d5..4039666 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -870,6 +870,7 @@ void WAYLAND_ReleaseKbdTables(const KBDTABLES *);
+
+ void wayland_pointer_init(struct wl_pointer *wl_pointer);
+ void wayland_pointer_deinit(void);
++int wayland_pointer_leave_timeout(BOOL flush);
+ void wayland_pointer_clear_constraint(void);
+
+
+diff --git a/dlls/winewayland.drv/waylanddrv_main.c b/dlls/winewayland.drv/waylanddrv_main.c
+index a8c0864..d36accb 100644
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -236,11 +236,13 @@ void wayland_dispatcher_wake(void)
+ static int dispatcher_dispatch(struct wl_display *display, struct wl_event_queue *queue)
+ {
+     struct pollfd pfd[2] = {{.fd = wl_display_get_fd(display)}, {.fd = dispatcher_wake_fd, .events = POLLIN}};
+-    int ret, timeout;
++    int ret, timeout, leave;
+
+     if (wl_display_dispatch_queue_pending(display, queue) == -1) return -1;
+     /* without a read intent: this takes the window data lock */
+     timeout = wayland_minimize_overdue();
++    leave = wayland_pointer_leave_timeout(FALSE);
++    if (leave >= 0 && (timeout < 0 || leave < timeout)) timeout = leave;
+
+     for (;;)
+     {
+@@ -296,7 +298,7 @@ static NTSTATUS waylanddrv_unix_read_events(void *arg)
+     {
+         while (wl_display_dispatch_queue(process_wayland.wl_display,
+                                          process_wayland.wl_event_queue) != -1)
+-            continue;
++            wayland_pointer_leave_timeout(TRUE); /* No timed poll in this fallback. */
+     }
+     /* This function only returns on a fatal error, e.g., if our connection
+      * to the Wayland server is lost. */

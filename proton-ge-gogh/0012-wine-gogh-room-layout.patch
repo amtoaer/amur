@@ -1,0 +1,141 @@
+Subject: [PATCH] winewayland: align gogh's client bottom before roommate layout
+
+gogh places the roommate strip using ClientToScreen and the work area
+while Unity is still a decorated xdg_toplevel. The usual output-origin
+hint leaves a gap under the client that carries over to the expanded
+canvas. By the time DComp marks the companion the strip is already placed.
+
+Choose a bottom-aligned virtual Y for the ordinary Unity window in
+single-layer alpha mode. Use the same output as GE's focus handling.
+Refresh after size and frame changes on the window thread, rechecking
+the role before moving. Leave compositor placement and layer margins alone.
+
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index a604fe6..97d77d5 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -91,6 +91,7 @@ enum wayland_window_message
+     WM_WAYLAND_RECALC_CLIENT_RECT,
+     WM_WAYLAND_RESTACK_CLIENTS,
+     WM_WAYLAND_MINIMIZE,
++    WM_WAYLAND_GOGH_ALIGN,
+ };
+
+ enum wayland_surface_config_state
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 60d097b..b9e79d5 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -1591,6 +1591,53 @@ static BOOL covers_owner_client_area(HWND owner, const struct window_rects *rect
+            rect->right <= window.right && rect->bottom <= window.bottom;
+ }
+
++static BOOL gogh_room_enabled(void)
++{
++    const char *alpha, *input, *single;
++
++    if (!process_name || strcmp(process_name, "gogh.exe")) return FALSE;
++    alpha = getenv("WINE_LAYERED_OVERLAY_ALPHA");
++    input = getenv("GOGH_WAYLAND_ALPHA_INPUT");
++    single = getenv("GOGH_SINGLE_LAYER");
++    /* Mirror DComp's defaults before it can publish an activation ID. */
++    return (!alpha || !*alpha || !strcmp(alpha, "1")) &&
++           (!input || strcmp(input, "0")) && (!single || strcmp(single, "0"));
++}
++
++/* gogh lays out the roommates before switching from its decorated room
++ * window to the companion. It subtracts the work area bottom from the old
++ * client bottom. Wayland supplies an output but no global toplevel position:
++ * use the bottom edge for this virtual Y instead of the usual top edge.
++ * display.c exposes the entire physical output as the Win32 work area. */
++static BOOL gogh_room_top(struct wayland_win_data *data, DWORD style, LONG *top)
++{
++    static const WCHAR unity[] = u"UnityWndClass";
++    WCHAR buffer[ARRAY_SIZE(unity) + 1];
++    UNICODE_STRING name = {0, sizeof(buffer), buffer};
++    struct wayland_surface *surface = data->wayland_surface;
++    struct surface_output_entry *entry;
++    const struct wayland_output_state *output;
++    LONG extent, height;
++
++    if (!surface || !wayland_surface_is_toplevel(surface) || wl_list_empty(&surface->output_list) ||
++        (surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) ||
++        (style & (WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE)) ||
++        (style & (WS_VISIBLE | WS_CAPTION)) != (WS_VISIBLE | WS_CAPTION) ||
++        IsRectEmpty(&data->rects.client) || !gogh_room_enabled()) return FALSE;
++    if (NtUserGetClassName(data->hwnd, FALSE, &name) != ARRAY_SIZE(unity) - 1 ||
++        memcmp(buffer, unity, sizeof(unity) - sizeof(WCHAR)) ||
++        NtUserGetProp(data->hwnd, u"AMUR.gogh.alpha.target")) return FALSE;
++
++    extent = data->rects.client.bottom - data->rects.window.top;
++    entry = wl_container_of(surface->output_list.next, entry, entry);
++    output = &entry->output->current;
++    pthread_mutex_lock(&process_wayland.output_mutex);
++    height = output->current_mode ? output->current_mode->height : 0;
++    if (extent > 0 && extent <= height) *top = output->physical_y + height - extent;
++    pthread_mutex_unlock(&process_wayland.output_mutex);
++    return extent > 0 && extent <= height;
++}
++
+ /***********************************************************************
+  *           WAYLAND_WindowPosChanged
+  */
+@@ -1727,6 +1774,13 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+         RB_FOR_EACH_ENTRY(popup_data, &win_data_rb, struct wayland_win_data, entry)
+             retry_suppressed_popup(popup_data, hwnd);
+     }
++    /* A resize or frame change need not generate a new output enter.
++     * Ignore pure translations, including the correction itself. */
++    if (surface && toplevel == hwnd && !fullscreen &&
++        new_rects->client.bottom - new_rects->window.top !=
++        data->rects.client.bottom - data->rects.window.top && gogh_room_enabled())
++        NtUserPostMessage(hwnd, WM_WAYLAND_GOGH_ALIGN, 0, 0);
++
+     data->rects = *new_rects;
+     data->is_fullscreen = fullscreen;
+     data->managed = managed;
+@@ -2044,6 +2098,27 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     case WM_WAYLAND_CONFIGURE:
+         wayland_configure_window(hwnd);
+         return 0;
++    case WM_WAYLAND_GOGH_ALIGN:
++    {
++        struct wayland_win_data *data;
++        RECT rect;
++        LONG top;
++        BOOL move;
++
++        /* Recheck the live role and size. A pending resize can outlive
++         * the room window. Never enter win32u's position code under the lock. */
++        if (!(data = wayland_win_data_get(hwnd))) return 0;
++        rect = data->rects.window;
++        move = gogh_room_top(data, NtUserGetWindowLongW(hwnd, GWL_STYLE), &top) && rect.top != top;
++        wayland_win_data_release(data);
++        if (move)
++        {
++            OffsetRect(&rect, 0, top - rect.top);
++            NtUserSetRawWindowPos(hwnd, rect, SWP_NOSIZE | SWP_NOACTIVATE |
++                                  SWP_NOZORDER | SWP_NOOWNERZORDER, FALSE);
++        }
++        return 0;
++    }
+     case WM_WAYLAND_RECALC_CLIENT_RECT:
+     {
+         struct wayland_win_data *data;
+@@ -2553,6 +2628,7 @@ BOOL WAYLAND_GetWindowStateUpdates(HWND hwnd, UINT *state_cmd, UINT *swp_flags,
+     else if (!*state_cmd && !*swp_flags && (data = wayland_win_data_get(hwnd)))
+     {
+         struct surface_output_entry *output_entry;
++        LONG top;
+
+         if (!(surface = data->wayland_surface)) goto skip;
+         if (!wayland_surface_is_toplevel(surface)) goto skip;
+@@ -2567,6 +2643,8 @@ BOOL WAYLAND_GetWindowStateUpdates(HWND hwnd, UINT *state_cmd, UINT *swp_flags,
+         output_entry = wl_container_of(surface->output_list.next, output_entry, entry);
+         OffsetRect(rect, output_entry->output->current.physical_x, output_entry->output->current.physical_y);
+
++        if (gogh_room_top(data, style, &top)) OffsetRect(rect, 0, top - rect->top);
++
+         TRACE("Moving hwnd=%p to %s\n", hwnd, wine_dbgstr_rect(rect));
+
+     skip:
