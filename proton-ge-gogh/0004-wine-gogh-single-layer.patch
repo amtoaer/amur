@@ -3,10 +3,29 @@ Only suppress ChambrDesktopCompositionWindow in Wine layered overlay mode.
 Leave the composition chain unbound in this case. GOGH_SINGLE_LAYER=0
 restores the two-window path for diagnosing regressions.
 
+On native Wayland, mark the paired Unity window with a fresh activation
+ID only when alpha input is enabled. Remove the matching ID on release
+and wake the window thread so DXGI can restore the original region.
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+index a9aa06f..038f8bc 100644
+--- a/dlls/dcomp/dcomp_private.h
++++ b/dlls/dcomp/dcomp_private.h
+@@ -38,6 +38,9 @@ struct composition_target
+     IDCompositionDevice *device;
+     IDCompositionVisual *root;
+     BOOL topmost;
++    BOOL unity_only;
++    HWND unity_window;
++    HANDLE alpha_id;
+     HWND hwnd;
+     struct list entry;
+     LONG ref;
 diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index 5b8f2be..0fb13ae 100644
 --- a/dlls/dcomp/device.c
 +++ b/dlls/dcomp/device.c
-@@ -98,7 +98,7 @@
+@@ -98,7 +98,7 @@ static HRESULT STDMETHODCALLTYPE device_Commit(IDCompositionDevice *iface)
      {
          struct composition_visual *visual;
          IDXGISwapChain1 *chain;
@@ -15,24 +34,34 @@ diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
          visual = impl_from_IDCompositionVisual(target->root);
          if (!visual->content) continue;
          hr = IUnknown_QueryInterface(visual->content, &IID_IDXGISwapChain1, (void **)&chain);
-diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
---- a/dlls/dcomp/dcomp_private.h
-+++ b/dlls/dcomp/dcomp_private.h
-@@ -38,6 +38,7 @@
-     IDCompositionDevice *device;
-     IDCompositionVisual *root;
-     BOOL topmost;
-+    BOOL unity_only;
-     HWND hwnd;
-     struct list entry;
-     LONG ref;
 diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
+index 872dfce..b1a60a4 100644
 --- a/dlls/dcomp/target.c
 +++ b/dlls/dcomp/target.c
-@@ -29,6 +29,41 @@
+@@ -29,6 +29,61 @@ WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
  static const WCHAR *wine_window_topmost_composed = L"wine_window_topmost_composed";
  static const WCHAR *wine_window_non_topmost_composed = L"wine_window_non_topmost_composed";
- 
+
++/* Mark just the main window paired with the suppressed composition target.
++ * DXGI reads this property before sampling the Unity back buffer. */
++static const WCHAR alpha_target[] = L"AMUR.gogh.alpha.target";
++
++static BOOL CALLBACK mark_unity_window(HWND hwnd, LPARAM param)
++{
++    struct composition_target *target = (struct composition_target *)param;
++    static LONG generation;
++    WCHAR name[64];
++    DWORD pid;
++
++    if (!GetWindowThreadProcessId(hwnd, &pid) || pid != GetCurrentProcessId()) return TRUE;
++    if (!GetClassNameW(hwnd, name, 64) || lstrcmpW(name, L"UnityWndClass")) return TRUE;
++    /* The plugin can reuse the helper HWND on the next activation. */
++    target->alpha_id = (HANDLE)(ULONG_PTR)(DWORD)InterlockedIncrement(&generation);
++    if (!SetPropW(hwnd, alpha_target, target->alpha_id)) return TRUE;
++    target->unity_window = hwnd;
++    return FALSE;
++}
++
 +static const WCHAR previous_proc[] = L"GE_gogh_previous_proc";
 +
 +static LRESULT CALLBACK gogh_window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
@@ -71,23 +100,34 @@ diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
  static HRESULT STDMETHODCALLTYPE target_QueryInterface(IDCompositionTarget *iface, REFIID iid, void **out)
  {
      TRACE("iface %p, iid %s, out %p!\n", iface, debugstr_guid(iid), out);
-@@ -70,6 +105,11 @@
- 
+@@ -69,6 +124,16 @@ static ULONG STDMETHODCALLTYPE target_Release(IDCompositionTarget *iface)
+
          prop = target->topmost ? wine_window_topmost_composed : wine_window_non_topmost_composed;
          RemovePropW(target->hwnd, prop);
++        if (target->unity_window && GetPropW(target->unity_window, alpha_target) == target->alpha_id)
++        {
++            RemovePropW(target->unity_window, alpha_target);
++            PostMessageW(target->unity_window, RegisterWindowMessageW(L"AMUR.gogh.alpha.update"), 0, 0);
++        }
 +        if (target->unity_only && (WNDPROC)GetWindowLongPtrW(target->hwnd, GWLP_WNDPROC) == gogh_window_proc)
 +        {
 +            SetWindowLongPtrW(target->hwnd, GWLP_WNDPROC, (LONG_PTR)GetPropW(target->hwnd, previous_proc));
 +            RemovePropW(target->hwnd, previous_proc);
 +        }
- 
+
          EnterCriticalSection(&device->cs);
          list_remove(&target->entry);
-@@ -154,6 +194,7 @@
+@@ -160,6 +225,13 @@ HRESULT create_target(struct composition_device *device, HWND hwnd, BOOL topmost
      target->IDCompositionTarget_iface.lpVtbl = &target_vtbl;
      target->ref = 1;
      target->hwnd = hwnd;
 +    target->unity_only = use_unity_window(hwnd);
++    if (target->unity_only && GetModuleHandleW(L"winewayland.drv"))
++    {
++        WCHAR enabled[2];
++        if (GetEnvironmentVariableW(L"GOGH_WAYLAND_ALPHA_INPUT", enabled, 2) == 1 && enabled[0] == '1')
++            EnumWindows(mark_unity_window, (LPARAM)target);
++    }
      target->topmost = topmost;
      target->device = &device->IDCompositionDevice_iface;
-     *new_target = &target->IDCompositionTarget_iface;
+     EnterCriticalSection(&device->cs);

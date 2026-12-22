@@ -27,7 +27,7 @@ Path('xvfb.auth').write_bytes(b'\xff\xff'+field(b'')*2+field(b'MIT-MAGIC-COOKIE-
 PY
 x86_64-w64-mingw32-g++ -std=c++17 -static -O2 "$tests/smoke.cpp" -o smoke.exe -ldcomp -ld3d11 -ldxgi -luuid
 if [[ -n $plugin ]]; then
-  x86_64-w64-mingw32-g++ -std=c++17 -static -O2 "$tests/plugin.cpp" -o plugin.exe -ld3d11 -ldxgi -luuid
+  x86_64-w64-mingw32-g++ -std=c++17 -static -O2 "$tests/plugin.cpp" -o plugin.exe -ld3d11 -ldxgi -luuid -lgdi32
   cc -O2 "$tests/observe.c" -o observe -lX11 -lXext -lXcomposite
 fi
 Xvfb -auth "$XAUTHORITY" -displayfd 3 -screen 0 1024x768x24 -nolisten tcp -noreset 3>display 2>xvfb.log &
@@ -51,7 +51,15 @@ export WINE_LAYERED_OVERLAY_ALPHA=1 PROTON_ENABLE_WAYLAND=0 GOGH_SINGLE_LAYER=1
 export PROTONFIXES_DISABLE=1 PROTONFIXES_DISABLE_UPSCALERS=1 PYTHONDONTWRITEBYTECODE=1
 export SteamAppId=0 SteamGameId=0 PROTON_LOG=1 PROTON_LOG_DIR="$work" DXVK_LOG_PATH="$work"
 mkdir -p "$STEAM_COMPAT_CLIENT_INSTALL_PATH" "$STEAM_COMPAT_DATA_PATH" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
-timeout 130 "$tool/proton" run "$work/smoke.exe" > smoke.log 2>&1
+unset DXVK_CONFIG DXVK_CONFIG_FILE
+timeout 130 "$tool/proton" run "$work/smoke.exe" default > unrelated.log 2>&1
+DXVK_CONFIG='dxgi.enableDummyCompositionSwapchain = True' \
+  timeout 130 "$tool/proton" run "$work/smoke.exe" dummy > dummy.log 2>&1
+grep -Fq 'Creating dummy swap chain' smoke_dxgi.log
+echo 'GE default and explicit dummy swapchain passed outside gogh'
+cp smoke.exe gogh.exe
+timeout 130 "$tool/proton" run "$work/gogh.exe" > smoke.log 2>&1
+grep -Fq 'deferring surface to DirectComposition commit' gogh_dxgi.log
 cmp "$tool/files/lib/wine/x86_64-windows/dcomp.dll" "$work/prefix/pfx/drive_c/windows/system32/dcomp.dll"
 cmp "$tool/files/lib/wine/dxvk/x86_64-windows/dxgi.dll" "$work/prefix/pfx/drive_c/windows/system32/dxgi.dll"
 echo 'Both DLLs matched the fresh prefix and both composition passes completed'
@@ -60,7 +68,8 @@ if [[ -z $plugin ]]; then exit 0; fi
 kill -0 "$xpid"
 ./observe >pixels.log &
 observer=$!
-timeout 130 "$tool/proton" run "$work/plugin.exe" "Z:${plugin//\//\\}" "Z:${work//\//\\}\\result.log" 110 > plugin.log 2>&1
+mv plugin.exe gogh.exe
+timeout 130 "$tool/proton" run "$work/gogh.exe" "Z:${plugin//\//\\}" "Z:${work//\//\\}\\result.log" 110 > plugin.log 2>&1
 cat result.log
 [[ $(grep -c 'frame 109 .*presented=1' result.log) == 2 ]]
 grep -Fq '[Simulated Unity main] depth=32 center=ffff0000 corner=00000000 input=1,0' pixels.log

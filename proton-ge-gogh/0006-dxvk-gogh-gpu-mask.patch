@@ -1,0 +1,317 @@
+Subject: [PATCH] d3d11: reduce gogh alpha to one byte per 8x8 block
+
+Offer a private interface without changing the stock swap-chain ABI.
+Use one storage texel per four blocks. Return unsupported when the GPU
+path is unavailable so the paired DXGI can use the full texture instead.
+The base implementation does not need a new mask on every present.
+
+diff --git a/src/d3d11/d3d11_interfaces.h b/src/d3d11/d3d11_interfaces.h
+index 4173052..86d5a3d 100644
+--- a/src/d3d11/d3d11_interfaces.h
++++ b/src/d3d11/d3d11_interfaces.h
+@@ -224,7 +224,16 @@ ID3DLowLatencyDevice : public IUnknown {
+ };
+
+
++// Optional private interface between this DXGI and the paired D3D11 presenter.
++// Leave IDXGIVkSwapChain3 unchanged for other frontends and stock D3D11.
++MIDL_INTERFACE("b756313d-37e6-4c40-8073-a3818567248f")
++ID3D11GoghSwapChain : public IDXGIVkSwapChain3 {
++  virtual HRESULT STDMETHODCALLTYPE QueueAlphaMask(ID3D11Texture2D* staging, BOOL* incremental) = 0;
++};
++
++
+ #ifndef _MSC_VER
++__CRT_UUID_DECL(ID3D11GoghSwapChain,       0xb756313d,0x37e6,0x4c40,0x80,0x73,0xa3,0x81,0x85,0x67,0x24,0x8f);
+ __CRT_UUID_DECL(ID3D11VkExtDevice,         0x8a6e3c42,0xf74c,0x45b7,0x82,0x65,0xa2,0x31,0xb6,0x77,0xca,0x17);
+ __CRT_UUID_DECL(ID3D11VkExtDevice1,        0xcfcf64ef,0x9586,0x46d0,0xbc,0xa4,0x97,0xcf,0x2c,0xa6,0x1b,0x06);
+ __CRT_UUID_DECL(ID3D11VkExtContext,        0xfd0bca13,0x5cb6,0x4c3a,0x98,0x7e,0x47,0x50,0xde,0x2c,0xa7,0x91);
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 279cfcf..327bc77 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -102,7 +102,8 @@ namespace dxvk {
+      || riid == __uuidof(IDXGIVkSwapChain)
+      || riid == __uuidof(IDXGIVkSwapChain1)
+      || riid == __uuidof(IDXGIVkSwapChain2)
+-     || riid == __uuidof(IDXGIVkSwapChain3)) {
++     || riid == __uuidof(IDXGIVkSwapChain3)
++     || riid == __uuidof(ID3D11GoghSwapChain)) {
+       *ppvObject = ref(this);
+       return S_OK;
+     }
+@@ -152,6 +153,51 @@ namespace dxvk {
+   }
+
+
++  HRESULT STDMETHODCALLTYPE D3D11SwapChain::QueueAlphaMask(ID3D11Texture2D* staging, BOOL* incremental) {
++    if (!staging || !incremental || m_backBuffers.empty())
++      return E_INVALIDARG;
++
++    auto ctx = m_parent->GetContext();
++    auto lock = ctx->LockContext();
++    Com<ID3D11Device> owner;
++    staging->GetDevice(&owner);
++    if (owner.ptr() != m_parent)
++      return E_INVALIDARG;
++
++    auto src = GetCommonTexture(m_backBuffers[0].ptr());
++    auto dst = GetCommonTexture(staging);
++    auto extent = src->GetImage()->info().extent;
++
++    // Each RGBA8_UINT texel carries four adjacent 8x8 block flags.
++    if (dst->GetMapMode() != D3D11_COMMON_TEXTURE_MAP_MODE_STAGING
++     || dst->Desc()->Format != DXGI_FORMAT_R8G8B8A8_UINT
++     || dst->Desc()->Width != (extent.width + 31) / 32
++     || dst->Desc()->Height != (extent.height + 7) / 8
++     || src->Desc()->SampleDesc.Count != 1)
++      return E_INVALIDARG;
++
++    auto layout = dst->GetSubresourceLayout(VK_IMAGE_ASPECT_COLOR_BIT, 0);
++    if (layout.Size / 4 > m_device->properties().core.properties.limits.maxTexelBufferElements
++     || !(m_device->getFormatFeatures(VK_FORMAT_R8G8B8A8_UINT).buffer & VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT))
++      return DXGI_ERROR_UNSUPPORTED;
++
++    // Compile on the calling thread so DXGI can fall back if creation fails.
++    try {
++      auto pipeline = m_device->getGoghAlphaPipeline();
++      ctx->EmitCs([pipeline, image = src->GetImage(), buffer = dst->GetMappedBuffer(0),
++                   pitch = uint32_t(layout.RowPitch / 4)] (DxvkContext* context) {
++        context->readGoghAlpha(pipeline, image, buffer, pitch);
++      });
++      ctx->TrackTextureSequenceNumber(dst, 0);
++      *incremental = FALSE;
++      return S_OK;
++    } catch (const DxvkError& e) {
++      Logger::warn(e.message());
++      return E_FAIL;
++    }
++  }
++
++
+   UINT STDMETHODCALLTYPE D3D11SwapChain::GetImageIndex() {
+     return 0;
+   }
+diff --git a/src/d3d11/d3d11_swapchain.h b/src/d3d11/d3d11_swapchain.h
+index 6a9ffaf..81e2fab 100644
+--- a/src/d3d11/d3d11_swapchain.h
++++ b/src/d3d11/d3d11_swapchain.h
+@@ -13,7 +13,7 @@ namespace dxvk {
+   class D3D11Device;
+   class D3D11DXGIDevice;
+
+-  class D3D11SwapChain : public ComObject<IDXGIVkSwapChain3> {
++  class D3D11SwapChain : public ComObject<ID3D11GoghSwapChain> {
+     constexpr static uint32_t DefaultFrameLatency = 1;
+   public:
+
+@@ -45,6 +45,8 @@ namespace dxvk {
+             REFIID                    riid,
+             void**                    ppBuffer);
+
++    HRESULT STDMETHODCALLTYPE QueueAlphaMask(ID3D11Texture2D* staging, BOOL* incremental) override;
++
+     UINT STDMETHODCALLTYPE GetImageIndex();
+
+     UINT STDMETHODCALLTYPE GetFrameLatency();
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 28741ea..d169a54 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -3962,6 +3962,52 @@ namespace dxvk {
+   }
+
+
++  void DxvkContext::readGoghAlpha(
++    const DxvkMetaImageToBufferCopy& pipeline,
++    const Rc<DxvkImage>&        image,
++    const Rc<DxvkBuffer>&       buffer,
++          uint32_t              pitch) {
++    endCurrentPass(true);
++    invalidateState();
++
++    // DXVK's D3D11 swap-chain images are always sampleable, even for a
++    // render-target-only DXGI back buffer. Keep the application's bindings.
++    DxvkImageViewKey src = { };
++    src.viewType = VK_IMAGE_VIEW_TYPE_2D;
++    src.format = image->info().format;
++    src.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++    src.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
++    src.mipCount = 1;
++    src.layerCount = 1;
++    auto imageView = image->createView(src);
++
++    DxvkBufferViewKey dst = { };
++    dst.format = VK_FORMAT_R8G8B8A8_UINT;
++    dst.usage = VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
++    dst.size = buffer->info().size;
++    auto bufferView = buffer->createView(dst);
++
++    std::array<DxvkResourceAccess, 2> accesses = {{
++      { *bufferView, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT },
++      { *imageView, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT, false },
++    }};
++    syncResources(DxvkCmdBuffer::ExecBuffer, accesses.size(), accesses.data());
++
++    std::array<DxvkDescriptorWrite, 2> descriptors = { };
++    descriptors[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
++    descriptors[0].descriptor = bufferView->getDescriptor(false);
++    descriptors[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++    descriptors[1].descriptor = imageView->getDescriptor();
++
++    auto count = util::computeBlockCount(image->info().extent, pipeline.workgroupSize);
++    m_cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.pipeline);
++    m_cmd->bindResources(DxvkCmdBuffer::ExecBuffer, pipeline.layout,
++      descriptors.size(), descriptors.data(), sizeof(pitch), &pitch);
++    m_cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer, count.width, count.height, 1);
++    m_flags.set(DxvkContextFlag::ForceWriteAfterWriteSync);
++  }
++
++
+   void DxvkContext::copyImageToBufferCs(
+     const Rc<DxvkBuffer>&       buffer,
+           VkDeviceSize          bufferOffset,
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index df247b9..eab862d 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -611,6 +611,12 @@ namespace dxvk {
+             VkExtent3D            extent,
+             VkDeviceSize          elementSize);
+
++    void readGoghAlpha(
++      const DxvkMetaImageToBufferCopy& pipeline,
++      const Rc<DxvkImage>&        image,
++      const Rc<DxvkBuffer>&       buffer,
++            uint32_t              pitch);
++
+     /**
+      * \brief Copies pages from a sparse resource to a buffer
+      *
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index a394c83..f09b08f 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -219,6 +219,10 @@ namespace dxvk {
+       return m_properties;
+     }
+
++    DxvkMetaImageToBufferCopy getGoghAlphaPipeline() {
++      return m_objects.metaCopy().getGoghAlphaPipeline();
++    }
++
+     /**
+      * \brief Queries format feature support
+      *
+diff --git a/src/dxvk/dxvk_meta_copy.cpp b/src/dxvk/dxvk_meta_copy.cpp
+index 661b1ec..93955d8 100644
+--- a/src/dxvk/dxvk_meta_copy.cpp
++++ b/src/dxvk/dxvk_meta_copy.cpp
+@@ -3,6 +3,8 @@
+ #include "dxvk_shader_builtin.h"
+ #include "dxvk_util.h"
+
++#include <dxvk_gogh_alpha.h>
++
+ namespace dxvk {
+
+   struct DxvkMetaImageCopyPushArgs {
+@@ -196,10 +198,29 @@ namespace dxvk {
+     for (const auto& p : m_imageBufferCopyPipelines)
+       vk->vkDestroyPipeline(vk->device(), p.second.pipeline, nullptr);
+
++    vk->vkDestroyPipeline(vk->device(), m_goghAlpha.pipeline, nullptr);
+     vk->vkDestroyPipeline(vk->device(), m_packedImageBufferCopyPipeline.pipeline, nullptr);
+   }
+
+
++  DxvkMetaImageToBufferCopy DxvkMetaCopyObjects::getGoghAlphaPipeline() {
++    std::lock_guard<dxvk::mutex> lock(m_mutex);
++    if (!m_goghAlpha.pipeline) {
++      const std::array<DxvkDescriptorSetLayoutBinding, 2> bindings = {{
++        { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
++        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,        1, VK_SHADER_STAGE_COMPUTE_BIT },
++      }};
++
++      m_goghAlpha.layout = m_device->createBuiltInPipelineLayout(0u,
++        VK_SHADER_STAGE_COMPUTE_BIT, sizeof(uint32_t), bindings.size(), bindings.data());
++      m_goghAlpha.pipeline = m_device->createBuiltInComputePipeline(
++        m_goghAlpha.layout, util::DxvkBuiltInShaderStage(dxvk_gogh_alpha, nullptr));
++      m_goghAlpha.workgroupSize = { 64, 64, 1 };
++    }
++    return m_goghAlpha;
++  }
++
++
+   DxvkMetaImageCopy DxvkMetaCopyObjects::getPipeline(const DxvkMetaImageCopy::Key& key) {
+     std::lock_guard<dxvk::mutex> lock(m_mutex);
+
+diff --git a/src/dxvk/dxvk_meta_copy.h b/src/dxvk/dxvk_meta_copy.h
+index d183d5c..f76b137 100644
+--- a/src/dxvk/dxvk_meta_copy.h
++++ b/src/dxvk/dxvk_meta_copy.h
+@@ -259,6 +259,8 @@ namespace dxvk {
+     DxvkMetaCopyObjects(DxvkDevice* device);
+     ~DxvkMetaCopyObjects();
+
++    DxvkMetaImageToBufferCopy getGoghAlphaPipeline();
++
+     /**
+      * \brief Gets or creates pipeline for image copies
+      *
+@@ -328,6 +330,7 @@ namespace dxvk {
+     std::unordered_map<DxvkMetaBufferToImageCopy::Key, DxvkMetaBufferToImageCopy, DxvkHash, DxvkEq> m_bufferImageCopyPipelines;
+     std::unordered_map<DxvkMetaImageToBufferCopy::Key, DxvkMetaImageToBufferCopy, DxvkHash, DxvkEq> m_imageBufferCopyPipelines;
+
++    DxvkMetaImageToBufferCopy m_goghAlpha = { };
+     DxvkMetaPackedBufferImageCopy m_packedImageBufferCopyPipeline = { };
+
+     std::vector<uint32_t> createVsCopyImage(
+diff --git a/src/dxvk/meson.build b/src/dxvk/meson.build
+index 29b6d44..ac607d5 100644
+--- a/src/dxvk/meson.build
++++ b/src/dxvk/meson.build
+@@ -4,6 +4,7 @@ dxvk_shaders = files([
+
+   'shaders/dxvk_dummy_frag.frag',
+
++  'shaders/dxvk_gogh_alpha.comp',
+   'shaders/dxvk_mipgen.comp',
+
+   'shaders/dxvk_present_frag.frag',
+diff --git a/src/dxvk/shaders/dxvk_gogh_alpha.comp b/src/dxvk/shaders/dxvk_gogh_alpha.comp
+new file mode 100644
+index 0000000..15306c1
+--- /dev/null
++++ b/src/dxvk/shaders/dxvk_gogh_alpha.comp
+@@ -0,0 +1,30 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++
++// Each invocation tests one 8x8 block, each workgroup covers 64x64 pixels.
++// Pack four adjacent flags into one store without 8-bit storage extensions.
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(set = 0, binding = 0, rgba8ui) uniform writeonly uimageBuffer dst;
++layout(set = 0, binding = 1) uniform texture2D src;
++layout(push_constant) uniform Args { uint pitch; };
++shared uint hits[64];
++
++void main() {
++  ivec2 size = textureSize(src, 0);
++  ivec2 start = ivec2(gl_GlobalInvocationID.xy) * 8;
++  ivec2 end = min(start + 8, size);
++  float alpha = 0.0;
++  for (int y = start.y; y < end.y; y++)
++    for (int x = start.x; x < end.x; x++)
++      alpha = max(alpha, texelFetch(src, ivec2(x, y), 0).a);
++
++  // Alpha is linear for both UNORM and sRGB. Split 15 and 16 at the midpoint.
++  uint i = gl_LocalInvocationIndex;
++  hits[i] = uint(alpha > 15.5 / 255.0);
++  barrier();
++
++  if ((i & 3u) == 0u && all(lessThan(start, size))) {
++    uint index = gl_GlobalInvocationID.y * pitch + gl_GlobalInvocationID.x / 4u;
++    imageStore(dst, int(index), uvec4(hits[i], hits[i+1], hits[i+2], hits[i+3]));
++  }
++}

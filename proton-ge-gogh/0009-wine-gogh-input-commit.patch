@@ -1,0 +1,113 @@
+Subject: [PATCH] winewayland: commit gogh hit region changes without redamaging the parent
+
+SetWindowRgn marks the whole win32u surface dirty, even for a hit-only
+change. When the Vulkan client covers the entire companion, Wine's SHM
+parent is cleared to transparent by the empty GDI clip after every flush.
+
+Remember a successful full clear on this pair of window and Wayland
+surfaces. A subsequent shape change with the same empty clip can commit
+input state alone. Keep the normal path for new surfaces, changed geometry,
+visible GDI, overlays, lost clients and failed first commits. This is
+independent of Vulkan incremental present and preserves Win32 hit testing.
+
+diff --git a/dlls/winewayland.drv/window_surface.c b/dlls/winewayland.drv/window_surface.c
+index 70d3741..0aea0be 100644
+--- a/dlls/winewayland.drv/window_surface.c
++++ b/dlls/winewayland.drv/window_surface.c
+@@ -84,6 +84,7 @@ struct wayland_window_surface
+     struct wayland_gdi_overlay_producer gdi_overlay;
+     BOOL layered;
+     BOOL occlusion_clipped;
++    unsigned int gogh_clear_serial;
+ };
+
+ static LONGLONG volatile gdi_overlay_next_producer_id;
+@@ -1193,6 +1194,57 @@ static void wayland_shm_buffer_copy_shape(struct wayland_shm_buffer *buffer, con
+     }
+ }
+
++/* SetWindowRgn dirties the entire win32u bitmap, even with redraw=FALSE.
++ * If Vulkan covers all of it, clear_outside_clip would erase every pixel
++ * again. Keep the last transparent parent and commit just its input state.
++ * A shape change alone is insufficient: GDI writes can share this flush.
++ *
++ * Called with the window surface locked. A nonzero clear_serial requests
++ * a normal full clear if this is the first flush on this Wayland surface. */
++static BOOL try_gogh_input_commit(struct wayland_window_surface *wws, BOOL shape_changed,
++                                  unsigned int *clear_serial)
++{
++    struct window_surface *window = &wws->header;
++    struct wayland_client_surface *client;
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    BOOL committed = FALSE;
++    RECT box;
++
++    if (!wws->occlusion_clipped || !window->clip_region ||
++        window->self_painted_region || window->gdi_over_paint_region ||
++        wws->gdi_overlay.slots_created || wws->gdi_overlay.pending_region ||
++        NtGdiGetRgnBox(window->clip_region, &box) != NULLREGION ||
++        !wayland_is_gogh_alpha_target(window->hwnd))
++        return FALSE;
++
++    if (!(data = wayland_win_data_get(window->hwnd))) return FALSE;
++    surface = data->wayland_surface;
++    client = data->client_surface;
++    if (!surface || !surface->window.visible || surface->window.minimized ||
++        !((wayland_surface_is_layer(surface) && surface->layer_companion) ||
++          wayland_surface_is_toplevel(surface)))
++        goto done;
++
++    *clear_serial = surface->serial;
++    if (!shape_changed || !surface->serial || surface->serial != wws->gogh_clear_serial ||
++        !client || !client->has_presented || !client->wl_subsurface || client->toplevel != window->hwnd ||
++        !data->window_contents || data->content_over_producer || surface->carrier_attached ||
++        surface->direct_dmabuf_surface || surface->alpha_multiplier != data->alpha_multiplier ||
++        surface->content_width != surface->window.rect.right - surface->window.rect.left ||
++        surface->content_height != surface->window.rect.bottom - surface->window.rect.top ||
++        !wayland_surface_has_buffer(surface) || !wayland_surface_reconfigure(surface))
++        goto done;
++
++    wayland_surface_sync_window_regions(surface, window);
++    wl_surface_commit(surface->wl_surface);
++    wl_display_flush(process_wayland.wl_display);
++    committed = TRUE;
++done:
++    wayland_win_data_release(data);
++    return committed;
++}
++
+ /***********************************************************************
+  *           wayland_window_surface_flush
+  */
+@@ -1214,6 +1266,11 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+     HRGN self_paint_clip = NULL, clip_region = window_surface->clip_region;
+     uint32_t buffer_format;
+     BYTE global_alpha = 0xff;
++    unsigned int clear_serial = 0;
++
++    if (EqualRect(dirty, &surface_rect) && try_gogh_input_commit(wws, shape_changed, &clear_serial))
++        return TRUE;
++    wws->gogh_clear_serial = 0;
+
+     if (!window_surface->app_painted_full && !window_surface->app_painted_region)
+     {
+@@ -1331,7 +1388,9 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+                                                  gdi_over_region, gdi_over_paint_region);
+     /* Child overlays and same-window GDI both take precedence over native pixels. */
+     content_over_producer = wws->gdi_overlay.slots_created || window_surface->self_painted_region;
+-    if (wws->occlusion_clipped)
++    if (clear_serial)
++        memset(shm_buffer->map_data, 0, shm_buffer->map_size);
++    else if (wws->occlusion_clipped)
+         wayland_shm_buffer_clear_outside_clip(shm_buffer, dirty, clip_region);
+
+     NtGdiSetRectRgn(shm_buffer->damage_region, 0, 0, 0, 0);
+@@ -1344,6 +1403,7 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+     if (overlay_flushed)
+         flushed = set_window_surface_contents(window_surface->hwnd, shm_buffer,
+                                               surface_damage_region, content_over_producer);
++    if (flushed) wws->gogh_clear_serial = clear_serial;
+     wl_display_flush(process_wayland.wl_display);
+
+ done:

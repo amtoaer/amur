@@ -1,0 +1,357 @@
+Subject: [PATCH] winewayland: use a configurable layer for the active gogh companion
+
+Let GE's role transition code reparent the existing Vulkan surface. Only
+the DComp-marked window may enter this layer. Preserve the monitor and
+its scale, ignore the previous toplevel position and do not confine the
+cursor or request keyboard focus. Tell DXGI when the layer exists.
+Use the top layer unless GOGH_WAYLAND_LAYER=overlay is requested.
+Keep the dynamic hit mask out of the visual constraints for the marked
+window, including in xdg mode, so dragging never switches presenters.
+
+On pointer leave, update Wine's last position inside a transparent
+gap without warping the host cursor. Skip active button grabs.
+
+diff --git a/dlls/winewayland.drv/wayland_pointer.c b/dlls/winewayland.drv/wayland_pointer.c
+index a4615ac..b5a91bb 100644
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -229,21 +229,92 @@ static void pointer_handle_enter(void *data, struct wl_pointer *wl_pointer,
+     pointer_handle_frame(NULL, pointer->wl_pointer);
+ }
+
++/* wl_pointer.leave has no coordinates. Without a final motion Wine keeps
++ * reporting the last pixel on the avatar to GetCursorPos and TrackMouseEvent.
++ * Choose a transparent point in the marked window for Wine's input queue only.
++ * The next enter always supplies the actual position. */
++static void gogh_pointer_leave(HWND hwnd, LONG x, LONG y)
++{
++    INPUT input = {0};
++    RECT rect, visible;
++    HRGN region, gaps;
++    BOOL right, bottom;
++    int i;
++
++    if (!wayland_is_gogh_alpha_target(hwnd)) return;
++    visible = NtUserGetVirtualScreenRect(MDT_RAW_DPI);
++    if (!NtUserGetWindowRect(hwnd, &rect, NtUserGetWinMonitorDpi(hwnd, MDT_RAW_DPI)) ||
++        !intersect_rect(&visible, &visible, &rect)) return;
++    if (!(region = NtGdiCreateRectRgn(0, 0, 0, 0))) return;
++    if (NtUserGetWindowRgnEx(hwnd, region, 0) == ERROR) goto done;
++
++    /* Prefer the corner farthest from the last hover point. */
++    right = x - visible.left < (visible.right - visible.left) / 2;
++    bottom = y - visible.top < (visible.bottom - visible.top) / 2;
++    for (i = 0; i < 4; ++i)
++    {
++        int cx = (right ^ (i & 1)) ? visible.right - 1 : visible.left;
++        int cy = (bottom ^ (i >> 1)) ? visible.bottom - 1 : visible.top;
++
++        if (NtGdiPtInRegion(region, cx - rect.left, cy - rect.top)) continue;
++        input.mi.dx = cx;
++        input.mi.dy = cy;
++        break;
++    }
++    if (i == 4)
++    {
++        /* Several avatars or menus can cover all four corners. The bounding
++         * box of the remaining gaps may itself contain hit pixels, so pick
++         * a point inside an actual rectangle of the difference. */
++        RGNDATA *data;
++        DWORD size;
++
++        if (!(gaps = NtGdiCreateRectRgn(visible.left - rect.left, visible.top - rect.top,
++                                        visible.right - rect.left, visible.bottom - rect.top))) goto done;
++        i = NtGdiCombineRgn(region, gaps, region, RGN_DIFF);
++        NtGdiDeleteObjectApp(gaps);
++        if (i == ERROR || i == NULLREGION) goto done;
++        if (!(size = NtGdiGetRegionData(region, 0, NULL)) || !(data = malloc(size))) goto done;
++        if (!NtGdiGetRegionData(region, size, data) || !data->rdh.nCount)
++        {
++            free(data);
++            goto done;
++        }
++        input.mi.dx = rect.left + ((RECT *)data->Buffer)->left;
++        input.mi.dy = rect.top + ((RECT *)data->Buffer)->top;
++        free(data);
++    }
++    input.type = INPUT_MOUSE;
++    input.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE;
++    NtUserSendHardwareInput(hwnd, SEND_HWMSG_NO_RAW, &input, 0);
++done:
++    NtGdiDeleteObjectApp(region);
++}
++
+ static void pointer_handle_leave(void *data, struct wl_pointer *wl_pointer,
+                                  uint32_t serial, struct wl_surface *wl_surface)
+ {
+     struct wayland_pointer *pointer = &process_wayland.pointer;
++    HWND hwnd;
++    LONG x, y;
++    BOOL notify;
+
+     InterlockedExchange(&process_wayland.input_serial, serial);
+
+     if (!wl_surface) return;
+
+-    TRACE("hwnd=%p\n", wl_surface_get_user_data(wl_surface));
++    hwnd = wl_surface_get_user_data(wl_surface);
++    TRACE("hwnd=%p\n", hwnd);
+
+     pthread_mutex_lock(&pointer->mutex);
++    notify = hwnd && pointer->focused_hwnd == hwnd && !pointer->button_serial;
++    x = pointer->frame.x;
++    y = pointer->frame.y;
+     pointer->focused_hwnd = NULL;
+     pointer->enter_serial = 0;
+     pthread_mutex_unlock(&pointer->mutex);
++
++    if (notify) gogh_pointer_leave(hwnd, x, y);
+ }
+
+ static void pointer_handle_button(void *data, struct wl_pointer *wl_pointer,
+@@ -1419,6 +1490,9 @@ BOOL WAYLAND_ClipCursor(const RECT *clip, BOOL reset)
+     if ((surface = data->wayland_surface))
+     {
+         wl_surface = surface->wl_surface;
++        /* win32u may request fullscreen confinement before DComp attaches.
++         * On a shaped overlay it would trap the pointer inside the character. */
++        if (wayland_surface_is_layer(surface) && surface->layer_companion) clip = NULL;
+         if (clip) wayland_surface_calc_confine(surface, clip, &confine_rect);
+         warp.x = cursor_pos.x - surface->window.rect.left;
+         warp.y = cursor_pos.y - surface->window.rect.top;
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 74b2436..3e6a092 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -28,6 +28,7 @@
+ #include <limits.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ #include <time.h>
+ #include <unistd.h>
+ #include <sys/socket.h>
+@@ -122,7 +123,8 @@ static void wayland_surface_sync_shape_input_region(struct wayland_surface *surf
+     BOOL transparent = (exstyle & WS_EX_TRANSPARENT) && (exstyle & WS_EX_LAYERED);
+     struct wl_region *region = NULL;
+
+-    if (transparent)
++    /* Never let the initial, unshaped companion eat desktop clicks. */
++    if (transparent || (!shape_region && wayland_surface_is_layer(surface) && surface->layer_companion))
+     {
+         region = wl_compositor_create_region(process_wayland.wl_compositor);
+         if (region) wl_surface_set_input_region(surface->wl_surface, region);
+@@ -151,6 +153,12 @@ static HRGN wayland_surface_get_window_shape_region(HWND hwnd)
+     return shape_region;
+ }
+
++BOOL wayland_is_gogh_alpha_target(HWND hwnd)
++{
++    const char *enabled = getenv("GOGH_WAYLAND_ALPHA_INPUT");
++    return enabled && !strcmp(enabled, "1") && NtUserGetProp(hwnd, u"AMUR.gogh.alpha.target");
++}
++
+ void wayland_surface_sync_window_regions(struct wayland_surface *surface,
+                                          struct window_surface *window_surface)
+ {
+@@ -167,8 +175,14 @@ void wayland_surface_sync_window_regions(struct wayland_surface *surface,
+             wayland_surface_get_window_shape_region(surface->hwnd);
+
+     wayland_surface_sync_shape_input_region(surface, shape_region);
+-    wayland_surface_set_region_constraints(surface, shape_region,
+-                                           window_surface ? window_surface->clip_region : 0);
++    /* This region is only a hit mask, including on the xdg fallback. The
++     * Vulkan client has its own per-pixel alpha. Applying a complex shape
++     * here would switch presenters whenever a drag clears the mask. */
++    if (shape_region && wayland_is_gogh_alpha_target(surface->hwnd))
++        wayland_surface_set_region_constraints(surface, 0, 0);
++    else
++        wayland_surface_set_region_constraints(surface, shape_region,
++                                               window_surface ? window_surface->clip_region : 0);
+
+     if (owned_shape_region) NtGdiDeleteObjectApp(owned_shape_region);
+ }
+@@ -2095,7 +2109,11 @@ static void wayland_surface_update_layer_config(struct wayland_surface *surface,
+     POINT position = {rect->left, rect->top};
+     RECT size = {0, 0, rect->right - rect->left, rect->bottom - rect->top};
+
+-    if (surface->layer_output && !IsRectEmpty(output_rect))
++    /* Window coordinates can include the former floating window's offset.
++     * The companion canvas starts at the selected output's physical origin. */
++    if (surface->layer_companion)
++        position.x = position.y = 0;
++    else if (surface->layer_output && !IsRectEmpty(output_rect))
+     {
+         position.x -= output_rect->left;
+         position.y -= output_rect->top;
+@@ -2117,13 +2135,14 @@ static void wayland_surface_update_layer_config(struct wayland_surface *surface,
+ /**********************************************************************
+  *          wayland_surface_make_layer
+  *
+- * Gives the layer-shell role to a tray menu or desktop-notification surface.
++ * Gives the layer-shell role to a tray menu, desktop notification or companion.
+  * Unlike an xdg_toplevel, layer-shell preserves the application's requested
+  * screen-edge position.
+  */
+-void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rect, BOOL menu)
++void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rect, BOOL menu, BOOL companion)
+ {
+     uint32_t keyboard_interactivity = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE;
++    BOOL overlay = menu;
+     struct wl_output *output;
+     double initial_scale;
+     RECT output_rect;
+@@ -2134,7 +2153,8 @@ void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rec
+     output = layer_surface_get_output(rect, &output_rect, &initial_scale);
+
+     if (surface->zwlr_layer_surface_v1 &&
+-        (surface->layer_output != output || surface->layer_menu != menu))
++        (surface->layer_output != output || surface->layer_menu != menu ||
++         surface->layer_companion != companion))
+         wayland_surface_clear_role(surface);
+
+     if (surface->zwlr_layer_surface_v1)
+@@ -2150,14 +2170,21 @@ void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rec
+     surface->role = WAYLAND_SURFACE_ROLE_LAYER;
+     surface->layer_output = output;
+     surface->layer_menu = menu;
++    surface->layer_companion = companion;
++    if (companion)
++    {
++        const char *layer = getenv("GOGH_WAYLAND_LAYER");
++        overlay = layer && !strcasecmp(layer, "overlay");
++    }
+     /* Tray menus must be above top-layer panels with exclusive focus.
+      * Keep their keyboard interactivity non-exclusive so outside clicks can
+      * still move focus away and dismiss the menu. */
+     surface->zwlr_layer_surface_v1 =
+         zwlr_layer_shell_v1_get_layer_surface(process_wayland.zwlr_layer_shell_v1,
+                                               surface->wl_surface, output,
+-                                              menu ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY :
+-                                                     ZWLR_LAYER_SHELL_V1_LAYER_TOP,
++                                              overlay ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY :
++                                                        ZWLR_LAYER_SHELL_V1_LAYER_TOP,
++                                              companion ? "gogh-companion" :
+                                               menu ? "wine-menu" : "wine-notification");
+     if (!surface->zwlr_layer_surface_v1) goto err;
+
+@@ -2177,6 +2204,7 @@ void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rec
+     wayland_surface_init_fractional_scale(surface, initial_scale);
+     wayland_surface_update_layer_config(surface, rect, &output_rect);
+     if (surface->layer_menu) wayland_set_layer_menu_hwnd(surface->hwnd);
++    if (companion) NtUserSetProp(surface->hwnd, u"AMUR.gogh.layer", UlongToHandle(1));
+
+     wl_surface_commit(surface->wl_surface);
+     wl_display_flush(process_wayland.wl_display);
+@@ -2294,6 +2322,7 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+
+     case WAYLAND_SURFACE_ROLE_LAYER:
+         if (surface->layer_menu) wayland_clear_layer_menu_hwnd(surface->hwnd);
++        if (surface->layer_companion) NtUserRemoveProp(surface->hwnd, u"AMUR.gogh.layer");
+         if (surface->zwlr_layer_surface_v1)
+         {
+             zwlr_layer_surface_v1_destroy(surface->zwlr_layer_surface_v1);
+@@ -2301,6 +2330,7 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+         }
+         surface->layer_output = NULL;
+         surface->layer_menu = FALSE;
++        surface->layer_companion = FALSE;
+         break;
+
+     case WAYLAND_SURFACE_ROLE_SUBSURFACE:
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 41dfc20..a604fe6 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -590,6 +590,7 @@ struct wayland_surface
+             struct zwlr_layer_surface_v1 *zwlr_layer_surface_v1;
+             struct wl_output *layer_output;
+             BOOL layer_menu;
++            BOOL layer_companion;
+         };
+     };
+     struct wp_alpha_modifier_surface_v1 *wp_alpha_modifier_surface_v1;
+@@ -657,7 +658,7 @@ void wayland_surface_make_subsurface(struct wayland_surface *surface,
+                                      BOOL stack_below_parent);
+ void wayland_surface_make_popup(struct wayland_surface *surface,
+                                 struct wayland_surface *owner);
+-void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rect, BOOL menu);
++void wayland_surface_make_layer(struct wayland_surface *surface, const RECT *rect, BOOL menu, BOOL companion);
+ void wayland_surface_clear_role(struct wayland_surface *surface);
+ void wayland_surface_attach_shm(struct wayland_surface *surface,
+                                 struct wayland_shm_buffer *shm_buffer,
+@@ -677,6 +678,7 @@ POINT map_point_from_surface(struct wayland_surface *surface, POINT point);
+ BOOL wayland_surface_get_max_track_size(struct wayland_surface *surface, SIZE *size);
+ BOOL wayland_surface_has_hwnd_dmabuf_content(struct wayland_surface *surface);
+ BOOL wayland_surface_client_is_unmaskable(struct wayland_surface *surface);
++BOOL wayland_is_gogh_alpha_target(HWND hwnd);
+ void wayland_surface_sync_window_regions(struct wayland_surface *surface,
+                                          struct window_surface *window_surface);
+ BOOL wayland_surface_attach_transparent_carrier(struct wayland_surface *surface);
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 927f536..60d097b 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -728,7 +728,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+                                                     struct wayland_surface *toplevel_surface,
+                                                     struct wayland_surface *owner_surface,
+                                                     BOOL use_layer_shell,
+-                                                    BOOL layer_menu,
++                                                    BOOL layer_menu, BOOL layer_companion,
+                                                     struct window_surface *window_surface,
+                                                     UINT swp_flags,
+                                                     BOOL has_menu_popup_owner,
+@@ -906,7 +906,7 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+         wayland_surface_make_popup(surface, owner_surface);
+         break;
+     case WAYLAND_SURFACE_ROLE_LAYER:
+-        wayland_surface_make_layer(surface, &data->rects.window, layer_menu);
++        wayland_surface_make_layer(surface, &data->rects.window, layer_menu, layer_companion);
+         break;
+     case WAYLAND_SURFACE_ROLE_SUBSURFACE:
+         wayland_surface_make_subsurface(surface, toplevel_surface,
+@@ -1603,7 +1603,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     struct wayland_win_data *data, *toplevel_data, *owner_data;
+     BOOL managed, fullscreen = swp_flags & WINE_SWP_FULLSCREEN;
+     BOOL tray_menu = swp_flags & WINE_SWP_TRAY_MENU;
+-    BOOL notification = FALSE;
++    BOOL notification = FALSE, companion = FALSE;
+     BOOL use_layer_shell = FALSE;
+     BOOL attach_to_owner = FALSE;
+     HWND win32_owner;
+@@ -1625,14 +1625,24 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     menu_popup_owner = wayland_is_menu_popup_candidate(hwnd) ? get_menu_popup_owner(hwnd, owner_hint) : NULL;
+     managed = is_window_managed(hwnd, menu_popup_owner, swp_flags, fullscreen);
+     if (!tray_menu && surface && process_wayland.zwlr_layer_shell_v1)
+-        notification = is_notification_window(hwnd, swp_flags, new_rects);
++    {
++        /* Only DComp's active Unity target has this property. Its region
++         * updates also pass through WindowPosChanged on entry and exit. */
++        if (toplevel == hwnd && wayland_is_gogh_alpha_target(hwnd))
++        {
++            const char *env = getenv("GOGH_WAYLAND_LAYER_SHELL");
++            companion = !env || strcmp(env, "0") != 0;
++            if (companion) backing_parent = NULL;
++        }
++        if (!companion) notification = is_notification_window(hwnd, swp_flags, new_rects);
++    }
+     if (backing_parent)
+     {
+         managed = FALSE;
+         toplevel = backing_parent;
+         owner = NULL;
+     }
+-    else if ((tray_menu || notification) && surface && process_wayland.zwlr_layer_shell_v1)
++    else if ((tray_menu || notification || companion) && surface && process_wayland.zwlr_layer_shell_v1)
+     {
+         managed = FALSE;
+         toplevel = NULL;
+@@ -1734,7 +1744,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+         }
+     }
+     else if (wayland_win_data_create_wayland_surface(data, toplevel_surface, owner_surface,
+-                                                     use_layer_shell, tray_menu, surface, swp_flags,
++                                                     use_layer_shell, tray_menu, companion, surface, swp_flags,
+                                                      menu_popup_owner != NULL,
+                                                      backing_parent != NULL))
+     {

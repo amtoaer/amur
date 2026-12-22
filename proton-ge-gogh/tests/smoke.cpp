@@ -4,6 +4,7 @@
 #include <dxgi1_2.h>
 #include <dcomp.h>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 #define CHECK(expr)                                                            \
   do {                                                                         \
@@ -13,7 +14,7 @@
       return 1;                                                                \
     }                                                                          \
   } while (0)
-int main() {
+int main(int argc, char **argv) {
   setbuf(stdout, nullptr);
   HWND hwnd = CreateWindowExW(0x082800a8, L"STATIC", L"Gogh-DComp-Test",
                               WS_POPUP, 45, 70, 320, 240, nullptr, nullptr,
@@ -46,16 +47,46 @@ int main() {
                                 DXGI_ALPHA_MODE_PREMULTIPLIED,
                                 0};
   std::vector<UINT> pixels(320 * 240);
-  for (int pass = 0; pass < 2; pass++) {
+  // Run the same binary under two different names. A process other than
+  // gogh must retain both GE's default and explicit dummy-swapchain mode.
+  if (argc > 1) {
+    IDXGISwapChain1 *chain = nullptr;
+    IDCompositionDevice *device = nullptr;
+    HRESULT result = f->CreateSwapChainForComposition(dev, &desc, nullptr, &chain);
+    bool dummy = !strcmp(argv[1], "dummy");
+    if (result != (dummy ? S_OK : E_NOTIMPL) || !!chain != dummy)
+      return 4;
+    if (chain)
+      chain->Release();
+    if (DCompositionCreateDevice2(nullptr, IID_PPV_ARGS(&device)) != E_NOTIMPL || device)
+      return 5;
+    printf("unrelated process %s OK\n", argv[1]);
+  }
+  for (int pass = 0; argc == 1 && pass < 2; pass++) {
     IDXGISwapChain1 *chain;
     IDCompositionDevice *device;
     IDCompositionTarget *target;
     IDCompositionVisual *visual;
     CHECK(f->CreateSwapChainForComposition(dev, &desc, nullptr, &chain));
+    if (chain->Present(0, DXGI_PRESENT_TEST) != DXGI_STATUS_OCCLUDED)
+      return 6;
     CHECK(DCompositionCreateDevice2(nullptr, IID_PPV_ARGS(&device)));
     CHECK(device->CreateTargetForHwnd(hwnd, TRUE, &target));
+    IDCompositionDevice *other;
+    IDCompositionVisual *foreign;
+    CHECK(DCompositionCreateDevice2(nullptr, IID_PPV_ARGS(&other)));
+    CHECK(other->CreateVisual(&foreign));
+    other->Release();
+    if (target->SetRoot(foreign) != E_INVALIDARG)
+      return 7;
+    foreign->Release();
     CHECK(device->CreateVisual(&visual));
     CHECK(visual->SetContent(chain));
+    CHECK(visual->SetContent(nullptr));
+    CHECK(visual->SetContent(chain));
+    CHECK(target->SetRoot(visual));
+    CHECK(target->SetRoot(visual));
+    CHECK(target->SetRoot(nullptr));
     CHECK(target->SetRoot(visual));
     CHECK(device->Commit());
     printf("pass %d committed\n", pass);

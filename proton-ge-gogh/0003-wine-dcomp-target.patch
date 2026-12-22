@@ -5,7 +5,103 @@ Use a shared private-data GUID instead of the prototype compositor thread.
 Keep the QueryInterface reference for the lifetime of the visual content.
 The standalone winegcc build lists the new sources explicitly.
 
+Limit the subset to gogh.exe. Track visual ownership and serialize
+root/content changes with Commit. Drop replaced references outside the
+device lock and publish targets only after initialization.
+
+diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
+new file mode 100644
+index 0000000..a9aa06f
+--- /dev/null
++++ b/dlls/dcomp/dcomp_private.h
+@@ -0,0 +1,85 @@
++/*
++ * Copyright 2023 Zhiyi Zhang for CodeWeavers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#ifndef __WINE_DCOMP_PRIVATE_H
++#define __WINE_DCOMP_PRIVATE_H
++
++#include "dcomp.h"
++#include "d2d1_1.h"
++#include "wine/list.h"
++
++struct composition_device
++{
++    IDCompositionDevice IDCompositionDevice_iface;
++    IDCompositionDesktopDevice IDCompositionDesktopDevice_iface;
++    CRITICAL_SECTION cs;
++    struct list targets;
++    int version;
++    LONG ref;
++};
++
++struct composition_target
++{
++    IDCompositionTarget IDCompositionTarget_iface;
++    IDCompositionDevice *device;
++    IDCompositionVisual *root;
++    BOOL topmost;
++    HWND hwnd;
++    struct list entry;
++    LONG ref;
++};
++
++struct composition_visual
++{
++    IDCompositionVisual2 IDCompositionVisual2_iface;
++    struct composition_device *device;
++    IUnknown *content;
++    BOOL is_root;
++    int version;
++    LONG ref;
++};
++
++static inline struct composition_device *impl_from_IDCompositionDevice(IDCompositionDevice *iface)
++{
++    return CONTAINING_RECORD(iface, struct composition_device, IDCompositionDevice_iface);
++}
++
++static inline struct composition_device *impl_from_IDCompositionDesktopDevice(IDCompositionDesktopDevice *iface)
++{
++    return CONTAINING_RECORD(iface, struct composition_device, IDCompositionDesktopDevice_iface);
++}
++
++static inline struct composition_target *impl_from_IDCompositionTarget(IDCompositionTarget *iface)
++{
++    return CONTAINING_RECORD(iface, struct composition_target, IDCompositionTarget_iface);
++}
++
++static inline struct composition_visual *impl_from_IDCompositionVisual(IDCompositionVisual *iface)
++{
++    return CONTAINING_RECORD(iface, struct composition_visual, IDCompositionVisual2_iface);
++}
++
++static inline struct composition_visual *impl_from_IDCompositionVisual2(IDCompositionVisual2 *iface)
++{
++    return CONTAINING_RECORD(iface, struct composition_visual, IDCompositionVisual2_iface);
++}
++
++HRESULT create_target(struct composition_device *device, HWND hwnd, BOOL topmost, IDCompositionTarget **target);
++BOOL is_device_visual(IDCompositionVisual *iface, struct composition_device *device);
++HRESULT create_visual(struct composition_device *device, int version, REFIID iid, void **visual);
++
++#endif /* __WINE_DCOMP_PRIVATE_H */
 diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
+index d0eb920..5b8f2be 100644
 --- a/dlls/dcomp/device.c
 +++ b/dlls/dcomp/device.c
 @@ -1,5 +1,6 @@
@@ -15,13 +111,12 @@ diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
   *
   * This library is free software; you can redistribute it and/or
   * modify it under the terms of the GNU Lesser General Public
-@@ -16,35 +17,596 @@
+@@ -16,32 +17,604 @@
   * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
   */
  #include <stdarg.h>
--
 +#include <stdlib.h>
-+
+
 +#define COBJMACROS
  #include "windef.h"
  #include "winbase.h"
@@ -33,9 +128,10 @@ diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
  #include "dxgi.h"
 +#include "dwmapi.h"
  #include "wine/debug.h"
- 
+
  WINE_DEFAULT_DEBUG_CHANNEL(dcomp);
- 
+
+-HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice *dxgi_device, REFIID iid, void **device)
 +static HRESULT STDMETHODCALLTYPE device_QueryInterface(IDCompositionDevice *iface,
 +        REFIID iid, void **out)
 +{
@@ -74,12 +170,13 @@ diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
 +}
 +
 +static ULONG STDMETHODCALLTYPE device_Release(IDCompositionDevice *iface)
-+{
+ {
+-    FIXME("%p, %s, %p.\n", dxgi_device, debugstr_guid(iid), device);
 +    struct composition_device *device = impl_from_IDCompositionDevice(iface);
 +    ULONG ref = InterlockedDecrement(&device->ref);
 +
 +    TRACE("iface %p, ref %lu.\n", iface, ref);
-+
+
 +    if (!ref)
 +    {
 +        DeleteCriticalSection(&device->cs);
@@ -117,12 +214,14 @@ diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
 +static HRESULT STDMETHODCALLTYPE device_WaitForCommitCompletion(IDCompositionDevice *iface)
 +{
 +    FIXME("iface %p stub!\n", iface);
-+    return E_NOTIMPL;
-+}
-+
+     return E_NOTIMPL;
+ }
+
+-HRESULT WINAPI DCompositionCreateDevice2(IUnknown *rendering_device, REFIID iid, void **device)
 +static HRESULT STDMETHODCALLTYPE device_GetFrameStatistics(IDCompositionDevice *iface,
 +        DCOMPOSITION_FRAME_STATISTICS *statistics)
-+{
+ {
+-    FIXME("%p, %s, %p.\n", rendering_device, debugstr_guid(iid), device);
 +    FIXME("iface %p, statistics %p stub!\n", iface, statistics);
 +    return E_NOTIMPL;
 +}
@@ -142,7 +241,7 @@ diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
 +{
 +    TRACE("iface %p, visual %p\n", iface, visual);
 +
-+    return create_visual(1, &IID_IDCompositionVisual, (void **)visual);
++    return create_visual(impl_from_IDCompositionDevice(iface), 1, &IID_IDCompositionVisual, (void **)visual);
 +}
 +
 +static HRESULT STDMETHODCALLTYPE device_CreateSurface(IDCompositionDevice *iface,
@@ -337,7 +436,9 @@ diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
 +
 +    return IDCompositionDevice_AddRef(&device->IDCompositionDevice_iface);
 +}
-+
+
+-    /* Try to workaround Chromium race fixed by Chromium commit 1c13c9105b40e83f87ebcad104fab57fcef43eb9. */
+-    Sleep(50);
 +static ULONG STDMETHODCALLTYPE desktop_device_Release(IDCompositionDesktopDevice *iface)
 +{
 +    struct composition_device *device = impl_from_IDCompositionDesktopDevice(iface);
@@ -361,20 +462,20 @@ diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
 +    FIXME("iface %p stub!\n", iface);
 +    return E_NOTIMPL;
 +}
-+
+
 +static HRESULT STDMETHODCALLTYPE desktop_device_GetFrameStatistics(IDCompositionDesktopDevice *iface,
 +        DCOMPOSITION_FRAME_STATISTICS *statistics)
 +{
 +    FIXME("iface %p, statistics %p stub!\n", iface, statistics);
-+    return E_NOTIMPL;
-+}
-+
+     return E_NOTIMPL;
+ }
+
 +static HRESULT STDMETHODCALLTYPE desktop_device_CreateVisual(IDCompositionDesktopDevice *iface,
 +        IDCompositionVisual2 **visual)
 +{
 +    TRACE("iface %p, visual %p\n", iface, visual);
 +
-+    return create_visual(2, &IID_IDCompositionVisual2, (void **)visual);
++    return create_visual(impl_from_IDCompositionDesktopDevice(iface), 2, &IID_IDCompositionVisual2, (void **)visual);
 +}
 +
 +static HRESULT STDMETHODCALLTYPE desktop_device_CreateSurfaceFactory(IDCompositionDesktopDevice *iface,
@@ -586,141 +687,47 @@ diff --git a/dlls/dcomp/device.c b/dlls/dcomp/device.c
 +    return hr;
 +}
 +
- HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice *dxgi_device, REFIID iid, void **device)
- {
--    FIXME("%p, %s, %p.\n", dxgi_device, debugstr_guid(iid), device);
--
--    return E_NOTIMPL;
++HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice *dxgi_device, REFIID iid, void **device)
++{
 +    TRACE("%p, %s, %p\n", dxgi_device, debugstr_guid(iid), device);
++
++    if (GetModuleHandleW(L"gogh.exe") != GetModuleHandleW(NULL))
++        return E_NOTIMPL;
 +
 +    if (!IsEqualIID(iid, &IID_IDCompositionDevice))
 +        return E_NOINTERFACE;
 +
 +    return create_device(1, iid, device);
- }
- 
- HRESULT WINAPI DCompositionCreateDevice2(IUnknown *rendering_device, REFIID iid, void **device)
- {
++}
++
++HRESULT WINAPI DCompositionCreateDevice2(IUnknown *rendering_device, REFIID iid, void **device)
++{
 +    TRACE("%p, %s, %p\n", rendering_device, debugstr_guid(iid), device);
 +
++    if (GetModuleHandleW(L"gogh.exe") != GetModuleHandleW(NULL))
++    {
++        /* Preserve Wine's Chromium startup workaround outside gogh. */
++        Sleep(50);
++        return E_NOTIMPL;
++    }
++
 +    if (!IsEqualIID(iid, &IID_IDCompositionDevice)
++            && !IsEqualIID(iid, &IID_IDCompositionDevice2)
 +            && !IsEqualIID(iid, &IID_IDCompositionDesktopDevice))
 +        return E_NOINTERFACE;
 +
 +    return create_device(2, iid, device);
 +}
 +
-+HRESULT WINAPI DCompositionCreateDevice3(IUnknown *rendering_device, REFIID iid, void **device)
-+{
+ HRESULT WINAPI DCompositionCreateDevice3(IUnknown *rendering_device, REFIID iid, void **device)
+ {
      FIXME("%p, %s, %p.\n", rendering_device, debugstr_guid(iid), device);
- 
--    /* Try to workaround Chromium race fixed by Chromium commit 1c13c9105b40e83f87ebcad104fab57fcef43eb9. */
--    Sleep(50);
--
--    return E_NOTIMPL;
--}
--
--HRESULT WINAPI DCompositionCreateDevice3(IUnknown *rendering_device, REFIID iid, void **device)
--{
--    FIXME("%p, %s, %p.\n", rendering_device, debugstr_guid(iid), device);
--
--    return E_NOTIMPL;
--}
-+    return E_NOTIMPL;
-+}
-diff --git a/dlls/dcomp/dcomp_private.h b/dlls/dcomp/dcomp_private.h
-new file mode 100644
---- /dev/null
-+++ b/dlls/dcomp/dcomp_private.h
-@@ -0,0 +1,83 @@
-+/*
-+ * Copyright 2023 Zhiyi Zhang for CodeWeavers
-+ *
-+ * This library is free software; you can redistribute it and/or
-+ * modify it under the terms of the GNU Lesser General Public
-+ * License as published by the Free Software Foundation; either
-+ * version 2.1 of the License, or (at your option) any later version.
-+ *
-+ * This library is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-+ * Lesser General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU Lesser General Public
-+ * License along with this library; if not, write to the Free Software
-+ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
-+ */
-+#ifndef __WINE_DCOMP_PRIVATE_H
-+#define __WINE_DCOMP_PRIVATE_H
-+
-+#include "dcomp.h"
-+#include "d2d1_1.h"
-+#include "wine/list.h"
-+
-+struct composition_device
-+{
-+    IDCompositionDevice IDCompositionDevice_iface;
-+    IDCompositionDesktopDevice IDCompositionDesktopDevice_iface;
-+    CRITICAL_SECTION cs;
-+    struct list targets;
-+    int version;
-+    LONG ref;
-+};
-+
-+struct composition_target
-+{
-+    IDCompositionTarget IDCompositionTarget_iface;
-+    IDCompositionDevice *device;
-+    IDCompositionVisual *root;
-+    BOOL topmost;
-+    HWND hwnd;
-+    struct list entry;
-+    LONG ref;
-+};
-+
-+struct composition_visual
-+{
-+    IDCompositionVisual2 IDCompositionVisual2_iface;
-+    IUnknown *content;
-+    BOOL is_root;
-+    int version;
-+    LONG ref;
-+};
-+
-+static inline struct composition_device *impl_from_IDCompositionDevice(IDCompositionDevice *iface)
-+{
-+    return CONTAINING_RECORD(iface, struct composition_device, IDCompositionDevice_iface);
-+}
-+
-+static inline struct composition_device *impl_from_IDCompositionDesktopDevice(IDCompositionDesktopDevice *iface)
-+{
-+    return CONTAINING_RECORD(iface, struct composition_device, IDCompositionDesktopDevice_iface);
-+}
-+
-+static inline struct composition_target *impl_from_IDCompositionTarget(IDCompositionTarget *iface)
-+{
-+    return CONTAINING_RECORD(iface, struct composition_target, IDCompositionTarget_iface);
-+}
-+
-+static inline struct composition_visual *impl_from_IDCompositionVisual(IDCompositionVisual *iface)
-+{
-+    return CONTAINING_RECORD(iface, struct composition_visual, IDCompositionVisual2_iface);
-+}
-+
-+static inline struct composition_visual *impl_from_IDCompositionVisual2(IDCompositionVisual2 *iface)
-+{
-+    return CONTAINING_RECORD(iface, struct composition_visual, IDCompositionVisual2_iface);
-+}
-+
-+HRESULT create_target(struct composition_device *device, HWND hwnd, BOOL topmost, IDCompositionTarget **target);
-+HRESULT create_visual(int version, REFIID iid, void **visual);
-+
-+#endif /* __WINE_DCOMP_PRIVATE_H */
 diff --git a/dlls/dcomp/target.c b/dlls/dcomp/target.c
 new file mode 100644
+index 0000000..872dfce
 --- /dev/null
 +++ b/dlls/dcomp/target.c
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,170 @@
 +/*
 + * Copyright 2023 Zhiyi Zhang for CodeWeavers
 + *
@@ -782,7 +789,6 @@ new file mode 100644
 +{
 +    struct composition_target *target = impl_from_IDCompositionTarget(iface);
 +    ULONG ref = InterlockedDecrement(&target->ref);
-+    struct composition_visual *root_visual;
 +    const WCHAR *prop;
 +
 +    TRACE("iface %p, ref %lu.\n", iface, ref);
@@ -796,14 +802,10 @@ new file mode 100644
 +
 +        EnterCriticalSection(&device->cs);
 +        list_remove(&target->entry);
++        if (target->root) impl_from_IDCompositionVisual(target->root)->is_root = FALSE;
 +        LeaveCriticalSection(&device->cs);
++        if (target->root) IDCompositionVisual_Release(target->root);
 +        IDCompositionDevice_Release(target->device);
-+        if (target->root)
-+        {
-+            root_visual = impl_from_IDCompositionVisual(target->root);
-+            root_visual->is_root = FALSE;
-+            IDCompositionVisual_Release(target->root);
-+        }
 +        free(target);
 +    }
 +
@@ -814,27 +816,34 @@ new file mode 100644
 +        IDCompositionVisual *visual)
 +{
 +    struct composition_target *target = impl_from_IDCompositionTarget(iface);
-+    struct composition_visual *composition_visual;
++    struct composition_device *device = impl_from_IDCompositionDevice(target->device);
++    IDCompositionVisual *old;
 +
-+    TRACE("iface %p, visual %p\n", iface, visual);
++    if (visual && !is_device_visual(visual, device)) return E_INVALIDARG;
 +
++    EnterCriticalSection(&device->cs);
++    old = target->root;
++    if (visual == old)
++    {
++        LeaveCriticalSection(&device->cs);
++        return S_OK;
++    }
 +    if (visual)
 +    {
-+        composition_visual = impl_from_IDCompositionVisual(visual);
-+        if (composition_visual->is_root)
++        struct composition_visual *root = impl_from_IDCompositionVisual(visual);
++        if (root->is_root)
++        {
++            LeaveCriticalSection(&device->cs);
 +            return E_INVALIDARG;
-+
-+        composition_visual->is_root = TRUE;
++        }
++        root->is_root = TRUE;
 +        IDCompositionVisual_AddRef(visual);
 +    }
-+
-+    if (target->root)
-+    {
-+        composition_visual = impl_from_IDCompositionVisual(target->root);
-+        composition_visual->is_root = FALSE;
-+        IDCompositionVisual_Release(target->root);
-+    }
++    if (old) impl_from_IDCompositionVisual(old)->is_root = FALSE;
 +    target->root = visual;
++    LeaveCriticalSection(&device->cs);
++
++    if (old) IDCompositionVisual_Release(old);
 +    return S_OK;
 +}
 +
@@ -870,26 +879,31 @@ new file mode 100644
 +    if (!target)
 +        return E_OUTOFMEMORY;
 +
++    prop = topmost ? wine_window_topmost_composed : wine_window_non_topmost_composed;
++    if (!SetPropW(hwnd, prop, (HANDLE)1))
++    {
++        free(target);
++        return E_FAIL;
++    }
++
 +    IDCompositionDevice_AddRef(&device->IDCompositionDevice_iface);
-+    EnterCriticalSection(&device->cs);
-+    list_add_tail(&device->targets, &target->entry);
-+    LeaveCriticalSection(&device->cs);
 +    target->IDCompositionTarget_iface.lpVtbl = &target_vtbl;
 +    target->ref = 1;
 +    target->hwnd = hwnd;
 +    target->topmost = topmost;
 +    target->device = &device->IDCompositionDevice_iface;
++    EnterCriticalSection(&device->cs);
++    list_add_tail(&device->targets, &target->entry);
++    LeaveCriticalSection(&device->cs);
 +    *new_target = &target->IDCompositionTarget_iface;
-+
-+    prop = target->topmost ? wine_window_topmost_composed : wine_window_non_topmost_composed;
-+    SetPropW(target->hwnd, prop, (HANDLE)1);
 +    return S_OK;
 +}
 diff --git a/dlls/dcomp/visual.c b/dlls/dcomp/visual.c
 new file mode 100644
+index 0000000..c0b98f8
 --- /dev/null
 +++ b/dlls/dcomp/visual.c
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,278 @@
 +/*
 + * Copyright 2023 Zhiyi Zhang for CodeWeavers
 + *
@@ -959,6 +973,7 @@ new file mode 100644
 +    {
 +        if (visual->content)
 +            IUnknown_Release(visual->content);
++        IDCompositionDevice_Release(&visual->device->IDCompositionDevice_iface);
 +        free(visual);
 +    }
 +
@@ -1051,6 +1066,7 @@ new file mode 100644
 +{
 +    struct composition_visual *visual = impl_from_IDCompositionVisual2(iface);
 +    IDXGISwapChain1 *dxgi_swapchain = NULL;
++    IUnknown *old;
 +
 +    TRACE("iface %p, content %p.\n", iface, content);
 +
@@ -1061,9 +1077,11 @@ new file mode 100644
 +        return E_INVALIDARG;
 +    }
 +
-+    if (visual->content)
-+        IUnknown_Release(visual->content);
++    EnterCriticalSection(&visual->device->cs);
++    old = visual->content;
 +    visual->content = (IUnknown *)dxgi_swapchain;
++    LeaveCriticalSection(&visual->device->cs);
++    if (old) IUnknown_Release(old);
 +    return S_OK;
 +}
 +
@@ -1138,7 +1156,12 @@ new file mode 100644
 +    visual_SetBackFaceVisibility,
 +};
 +
-+HRESULT create_visual(int version, REFIID iid, void **new_visual)
++BOOL is_device_visual(IDCompositionVisual *iface, struct composition_device *device)
++{
++    return (const void *)iface->lpVtbl == &visual2_vtbl && impl_from_IDCompositionVisual(iface)->device == device;
++}
++
++HRESULT create_visual(struct composition_device *device, int version, REFIID iid, void **new_visual)
 +{
 +    struct composition_visual *visual;
 +    HRESULT hr;
@@ -1151,6 +1174,8 @@ new file mode 100644
 +        return E_OUTOFMEMORY;
 +
 +    visual->IDCompositionVisual2_iface.lpVtbl = &visual2_vtbl;
++    IDCompositionDevice_AddRef(&device->IDCompositionDevice_iface);
++    visual->device = device;
 +    visual->version = version;
 +    visual->ref = 1;
 +    hr = IUnknown_QueryInterface(&visual->IDCompositionVisual2_iface, iid, new_visual);

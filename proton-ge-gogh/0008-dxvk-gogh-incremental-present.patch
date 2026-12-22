@@ -1,0 +1,228 @@
+Subject: [PATCH] d3d11: optionally hint the union of gogh's previous and current bounds
+
+Use bit 1 of the input-mask byte to cover every nonzero RGBA channel.
+Enable only on request and with incremental present support. Do not
+change application rendering or DXGI Present1 semantics. This patch can
+be omitted independently of the input path.
+
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index 327bc77..1212938 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -1,6 +1,7 @@
+ #include "d3d11_context_imm.h"
+ #include "d3d11_device.h"
+ #include "d3d11_swapchain.h"
++#include "../util/util_env.h"
+
+ #include "../dxvk/dxvk_shader_spirv.h"
+
+@@ -153,6 +154,88 @@ namespace dxvk {
+   }
+
+
++  // Keep only a reference to the staging buffer, never to the swap-chain
++  // images. History is owned by the CS thread and reset on a missed sample.
++  struct D3D11SwapChain::GoghDamage {
++    Rc<DxvkBuffer> buffer;
++    uint32_t pitch;
++    VkExtent2D size;
++    VkRectLayerKHR previous = {};
++    bool valid = false;
++    bool logged = false;
++
++    GoghDamage(Rc<DxvkBuffer> buf, uint32_t stride, VkExtent3D extent)
++    : buffer(std::move(buf)), pitch(stride), size{extent.width, extent.height} { }
++
++    VkRectLayerKHR bounds() const {
++      uint32_t x0 = size.width, x1 = 0, y0 = size.height, y1 = 0;
++      for (uint32_t y = 0; y < size.height; y += 8) {
++        // Four flags per texel. The shader zeroes incomplete groups.
++        // A single padded box keeps the WSI hint small.
++        auto row = static_cast<const uint32_t*>(buffer->mapPtr(VkDeviceSize(y / 8) * pitch));
++        for (uint32_t x = 0; x < size.width; x += 32) {
++          if (!(row[x / 32] & 0x02020202u))
++            continue;
++          x0 = std::min(x0, x);
++          x1 = std::max(x1, x + 32);
++          y0 = std::min(y0, y);
++          y1 = std::max(y1, y + 8);
++        }
++      }
++
++      if (!x1)
++        return {};
++
++      // Include the filtering footprint at the edge of the content.
++      x0 -= std::min(x0, 2u);
++      y0 -= std::min(y0, 2u);
++      x1 = std::min(size.width, x1 + 2);
++      y1 = std::min(size.height, y1 + 2);
++      return {{int32_t(x0), int32_t(y0)}, {x1 - x0, y1 - y0}, 0};
++    }
++
++    void append(DxvkDevice& device, DirtyRectList& rects) {
++      // The mask and the full blit have both been submitted. Only wait
++      // for the former, after the flush and before queueing this present.
++      device.waitForResource(*buffer, DxvkAccess::Write);
++      if (device.getDeviceStatus() != VK_SUCCESS || !buffer->mapPtr(0)) {
++        valid = false;
++        return;
++      }
++
++      auto current = bounds();
++      if (valid) {
++        // Always repaint the interior, even when the silhouette did not
++        // change. Cover the old location as well to erase moved sprites.
++        auto box = current;
++        if (!box.extent.width) {
++          box = previous;
++        } else if (previous.extent.width) {
++          auto x = std::min(current.offset.x, previous.offset.x);
++          auto y = std::min(current.offset.y, previous.offset.y);
++          box.extent.width = std::max(current.offset.x + current.extent.width,
++                                      previous.offset.x + previous.extent.width) - x;
++          box.extent.height = std::max(current.offset.y + current.extent.height,
++                                       previous.offset.y + previous.extent.height) - y;
++          box.offset = {x, y};
++        }
++        if (!box.extent.width)
++          box.extent = {1, 1};
++        if (box.extent != size) {
++          if (!logged) {
++            Logger::info(str::format("Gogh: incremental present hint ", box.offset.x, ",", box.offset.y,
++              " ", box.extent.width, "x", box.extent.height));
++            logged = true;
++          }
++          rects.push_back(box);
++        }
++      }
++      previous = current;
++      valid = true;
++    }
++  };
++
++
+   HRESULT STDMETHODCALLTYPE D3D11SwapChain::QueueAlphaMask(ID3D11Texture2D* staging, BOOL* incremental) {
+     if (!staging || !incremental || m_backBuffers.empty())
+       return E_INVALIDARG;
+@@ -189,7 +272,16 @@ namespace dxvk {
+         context->readGoghAlpha(pipeline, image, buffer, pitch);
+       });
+       ctx->TrackTextureSequenceNumber(dst, 0);
+-      *incremental = FALSE;
++
++      static const bool requested = env::getEnvVar("GOGH_WAYLAND_DAMAGE") == "1";
++      *incremental = requested && m_device->features().khrIncrementalPresent
++        && (!m_hud || m_hud->empty());
++      if (*incremental) {
++        auto buffer = dst->GetMappedBuffer(0);
++        if (!m_goghDamage || m_goghDamage->buffer != buffer)
++          m_goghDamage = std::make_shared<GoghDamage>(buffer, uint32_t(layout.RowPitch), extent);
++        m_goghQueued = true;
++      }
+       return S_OK;
+     } catch (const DxvkError& e) {
+       Logger::warn(e.message());
+@@ -316,6 +408,9 @@ namespace dxvk {
+       return status == VK_SUCCESS ? S_OK : DXGI_STATUS_OCCLUDED;
+     }
+
++    if (!std::exchange(m_goghQueued, false) || hr != S_OK)
++      m_goghDamage.reset();
++
+     if (hr != S_OK) {
+       SyncFrameLatency();
+       return hr;
+@@ -328,6 +423,9 @@ namespace dxvk {
+       hr = E_FAIL;
+     }
+
++    if (hr != S_OK)
++      m_goghDamage.reset();
++
+     // Ensure to synchronize and release the frame latency semaphore
+     // even if presentation failed with STATUS_OCCLUDED, or otherwise
+     // applications using the semaphore may deadlock. This works because
+@@ -531,6 +629,11 @@ namespace dxvk {
+
+     DirtyRectList dirtyRects;
+
++    // These are WSI hints only. Do not request DXGI incremental
++    // composition, which has different semantics for discarded images.
++    if (incrementalPresent || srcRect.extent != dstSize || dstRect.extent != dstSize)
++      m_goghDamage.reset();
++
+     if (incrementalPresent) {
+       CompositeIncrementalPresent(immediateContext, pPresentParameters);
+
+@@ -580,11 +683,12 @@ namespace dxvk {
+       cColorSpace     = m_colorSpace,
+       cFrameId        = m_frameId,
+       cLatencyFrameId = latencyFrameId,
++      cDamage         = m_goghDamage,
+       cDirtyRects     = std::move(dirtyRects),
+       cClearColor     = m_clearColor,
+       cSrcRect        = srcRect,
+       cDstRect        = dstRect
+-    ] (DxvkContext* ctx) {
++    ] (DxvkContext* ctx) mutable {
+       if (cHud)
+         cHud->update(*cPresenter);
+
+@@ -608,6 +712,8 @@ namespace dxvk {
+       ctx->synchronizeWsi(cSync);
+       ctx->flushCommandList(nullptr, 0u);
+
++      if (cDamage)
++        cDamage->append(*cDevice, cDirtyRects);
+       cDevice->presentImage(cPresenter, cFrameId, cLatencyFrameId,
+         cDirtyRects.size(), cDirtyRects.data());
+     });
+diff --git a/src/d3d11/d3d11_swapchain.h b/src/d3d11/d3d11_swapchain.h
+index 81e2fab..cef8c6a 100644
+--- a/src/d3d11/d3d11_swapchain.h
++++ b/src/d3d11/d3d11_swapchain.h
+@@ -1,5 +1,7 @@
+ #pragma once
+
++#include <memory>
++
+ #include "d3d11_texture.h"
+
+ #include "../dxvk/hud/dxvk_hud.h"
+@@ -114,6 +116,10 @@ namespace dxvk {
+
+     using DirtyRectList = small_vector<VkRectLayerKHR, 4>;
+
++    struct GoghDamage;
++    std::shared_ptr<GoghDamage> m_goghDamage;
++    bool m_goghQueued = false;
++
+     enum BindingIds : uint32_t {
+       Image = 0,
+       Gamma = 1,
+diff --git a/src/dxvk/shaders/dxvk_gogh_alpha.comp b/src/dxvk/shaders/dxvk_gogh_alpha.comp
+index 15306c1..f413eca 100644
+--- a/src/dxvk/shaders/dxvk_gogh_alpha.comp
++++ b/src/dxvk/shaders/dxvk_gogh_alpha.comp
+@@ -13,14 +13,16 @@ void main() {
+   ivec2 size = textureSize(src, 0);
+   ivec2 start = ivec2(gl_GlobalInvocationID.xy) * 8;
+   ivec2 end = min(start + 8, size);
+-  float alpha = 0.0;
++  vec4 peak = vec4(0.0);
+   for (int y = start.y; y < end.y; y++)
+     for (int x = start.x; x < end.x; x++)
+-      alpha = max(alpha, texelFetch(src, ivec2(x, y), 0).a);
++      peak = max(peak, texelFetch(src, ivec2(x, y), 0));
+
+   // Alpha is linear for both UNORM and sRGB. Split 15 and 16 at the midpoint.
+   uint i = gl_LocalInvocationIndex;
+-  hits[i] = uint(alpha > 15.5 / 255.0);
++  // Bit 0 is the input mask. Bit 1 conservatively covers any nonzero
++  // channel, even faint shadows or transparent pixels with nonzero RGB.
++  hits[i] = uint(peak.a > 15.5 / 255.0) | (uint(any(greaterThan(peak, vec4(0.0)))) << 1);
+   barrier();
+
+   if ((i & 3u) == 0u && all(lessThan(start, size))) {

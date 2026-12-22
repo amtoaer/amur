@@ -4,19 +4,23 @@ AMUR（Amtoaer's User Repository）收录我在 Arch Linux 上使用的自定义
 
 ## 软件包
 
-### 在 niri 上使用 gogh 的陪伴模式
+[`proton-ge-gogh`](proton-ge-gogh/README.md) 是为 Steam 版 gogh 定制的 GE-Proton。在 niri 上，陪伴角色通过原生 Wayland 的 layer-shell 跨工作区显示，点击即可互动或拖动，透明处的点击交给下方应用。默认使用 Top 层，遇到全屏应用时让位。
 
-把 Steam 版 gogh 的陪伴窗口设为浮窗后，点击角色应该能与它互动，点击周围的透明区域则应该能操作下方的窗口。这三个包分别处理角色重影、分数缩放下的点击偏移和浮窗的点击穿透。
+本包可与原版 GE-Proton 共存，安装时会替换旧包 `ge-proton-amtoaer`。重启 Steam 后，在 gogh 的属性中选择带 `(gogh)` 的兼容工具，填入以下启动选项。
 
-| 包 | 在陪伴模式中的作用 |
-| --- | --- |
-| [`ge-proton-amtoaer`](ge-proton-amtoaer/README.md) | 隐藏重复显示角色的辅助窗口，由游戏主窗口显示角色并设置输入区。 |
-| [`xwayland-satellite-amtoaer-v3`](xwayland-satellite-amtoaer-v3/README.md) | 按窗口的缩放比例将 X11 输入区换算到 Wayland 坐标，让可点击区域与角色的位置对齐。 |
-| [`niri-elite-amtoaer-v3`](niri-elite-amtoaer-v3/README.md) | 当点击落在浮窗内、应用声明的输入区外时，niri 会把点击交给下方窗口。 |
+```text
+PROTON_ENABLE_WAYLAND=1 WINE_LAYERED_OVERLAY_ALPHA=1 GOGH_WAYLAND_ALPHA_INPUT=1 %command%
+```
 
-定制版 GE-Proton 可以与原版共存。在 Steam 中为 gogh 单独选择带 `(amtoaer)` 的兼容工具，按包内说明设置启动选项，让游戏通过 Xwayland 运行。
+**[增量呈现](proton-ge-gogh/README.md#可选的增量呈现)默认关闭。** 若想减少桌面合成器每帧刷新的面积，可用下面这行启动选项开启。
 
-**两个 `-v3` 包要求 CPU 支持 `x86-64-v3`**，pacman 不会检查这一点。它们会分别替换现有的 xwayland-satellite 和 niri，切换前请查看各自的回退说明。
+```text
+PROTON_ENABLE_WAYLAND=1 WINE_LAYERED_OVERLAY_ALPHA=1 GOGH_WAYLAND_ALPHA_INPUT=1 GOGH_WAYLAND_DAMAGE=1 %command%
+```
+
+驱动不支持增量呈现时会自动回退。关闭增量呈现后，陪伴层、点击穿透和透明父表面的刷新优化仍然生效。
+
+两种配置都使用 Top 层。若希望角色显示在全屏应用上方，在 `%command%` 前加 `GOGH_WAYLAND_LAYER=overlay`。修改启动选项后需重开游戏。
 
 ## 通过 paru 安装
 
@@ -27,12 +31,12 @@ AMUR（Amtoaer's User Repository）收录我在 Arch Linux 上使用的自定义
 Url = https://github.com/amtoaer/amur.git
 ```
 
-同步仓库、列出可用包，然后以 `ge-proton-amtoaer` 为例在本地构建并安装。
+同步仓库、列出可用包，然后在本地构建并安装 `proton-ge-gogh`。
 
 ```bash
 paru -Sy --pkgbuilds
 paru -Sl amur-src
-paru -S amur-src/ge-proton-amtoaer
+paru -S amur-src/proton-ge-gogh
 ```
 
 之后运行 `paru -Syu` 时会一并检查已安装包的更新。

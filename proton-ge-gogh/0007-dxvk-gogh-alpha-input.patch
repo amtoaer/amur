@@ -1,0 +1,586 @@
+Subject: [PATCH] dxgi: apply native Wayland companion hit regions on the UI thread
+
+Sample only the marked Unity target. Prefer a compact GPU mask, with
+asynchronous CPU readback as fallback. Preserve disjoint runs, original
+window state and drag handling. Only inset a monitor-sized companion
+when Wine did not give it a layer role. Invalidate samples on resize.
+A presenter may independently request a mask for every frame.
+
+diff --git a/src/dxgi/dxgi_gogh.cpp b/src/dxgi/dxgi_gogh.cpp
+new file mode 100644
+index 0000000..f824b57
+--- /dev/null
++++ b/src/dxgi/dxgi_gogh.cpp
+@@ -0,0 +1,467 @@
++#include "dxgi_gogh.h"
++
++#include <commctrl.h>
++#include <algorithm>
++#include <mutex>
++#include <vector>
++
++namespace dxvk {
++  namespace {
++    constexpr WCHAR layerProp[] = L"AMUR.gogh.layer";
++    constexpr WCHAR targetProp[] = L"AMUR.gogh.alpha.target";
++    constexpr UINT maxRects = 4096;
++
++    UINT updateMessage() {
++      static const UINT message = RegisterWindowMessageW(L"AMUR.gogh.alpha.update");
++      return message;
++    }
++
++    struct Mask {
++      HANDLE target = nullptr;
++      UINT width = 0;
++      UINT height = 0;
++      std::vector<RECT> rects;
++    };
++
++    // There is one companion per game process. Only the window thread
++    // touches the style and region. Do not call SendMessage or SetWindowRgn
++    // from Present: Unity may be waiting for that render thread.
++    std::mutex lock;
++    Mask pending;
++    HWND recipient = nullptr;
++    HHOOK bootstrap = nullptr;
++    bool posted = false;
++
++    struct WindowState {
++      HRGN original = nullptr;
++      bool transparent = false;
++      bool applied = false;
++      bool pressed = false;
++      Mask latest;
++    };
++
++    // Only Unity's window thread accesses this state.
++    WindowState unity;
++
++    void restore(HWND window, WindowState& state) {
++      if (state.applied) {
++        state.applied = false;
++        if (SetWindowRgn(window, state.original, FALSE))
++          state.original = nullptr;
++        auto style = GetWindowLongW(window, GWL_EXSTYLE);
++        if (state.transparent && (style & WS_EX_LAYERED))
++          SetWindowLongW(window, GWL_EXSTYLE, style | WS_EX_TRANSPARENT);
++      }
++      if (state.original)
++        DeleteObject(state.original);
++      state = {};
++    }
++
++    // win32u infers fullscreen from the window covering rcMonitor. On
++    // Wayland this gives the overlay a black backdrop and confines the
++    // pointer to the intersection of the monitor and our input region.
++    // Leave two rows free so the inset survives fractional scaling.
++    bool insetIfFullscreen(RECT& r) {
++      MONITORINFO info = {};
++      info.cbSize = sizeof(info);
++      if (!GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONULL), &info))
++        return false;
++      const RECT& m = info.rcMonitor;
++      if (r.left > m.left || r.top > m.top || r.right < m.right || r.bottom < m.bottom)
++        return false;
++      r.bottom = m.bottom - 2;
++      return true;
++    }
++
++    // Unity can resize the main window before DC_Start. A compositor
++    // configure can also skip WM_WINDOWPOSCHANGING, so check the actual
++    // geometry on the window thread before installing even an unchanged mask.
++    bool keepWindowed(HWND window) {
++      // Re-evaluate the Wayland role on the UI thread before applying the
++      // fallback inset. Wine publishes layerProp only on an actual layer.
++      if (!unity.applied && !GetPropW(window, layerProp))
++        SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_FRAMECHANGED
++                   | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSENDCHANGING);
++      if (GetPropW(window, layerProp))
++        return true;
++
++      RECT r;
++      if (!GetWindowRect(window, &r) || IsIconic(window))
++        return false;
++      if (!insetIfFullscreen(r))
++        return true;
++      if (!SetWindowPos(window, nullptr, 0, 0, r.right - r.left, r.bottom - r.top,
++                        SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER))
++        return false;
++      if (!GetWindowRect(window, &r) || insetIfFullscreen(r))
++        return false;
++      if (GetForegroundWindow() == window)
++        ClipCursor(nullptr);
++      Logger::info(str::format("Gogh: left monitor-sized fullscreen, window ",
++                               r.right - r.left, "x", r.bottom - r.top));
++      return true;
++    }
++
++    // Clamp subsequent SetWindowPos requests before Wine sends a new
++    // xdg_toplevel.set_fullscreen and grabs the pointer again.
++    void limitSize(HWND window, WINDOWPOS& pos) {
++      if (pos.flags & (SWP_NOSIZE | SWP_HIDEWINDOW))
++        return;
++      RECT r = {pos.x, pos.y, 0, 0};
++      if ((pos.flags & SWP_NOMOVE) && !GetWindowRect(window, &r))
++        return;
++      r.right = r.left + pos.cx;
++      r.bottom = r.top + pos.cy;
++      if (insetIfFullscreen(r))
++        pos.cy = r.bottom - r.top;
++    }
++
++    HRGN makeRegion(HWND window, const Mask& mask) {
++      RECT client, frame;
++      POINT pos = {};
++      if (!GetClientRect(window, &client) || !GetWindowRect(window, &frame)
++       || !ClientToScreen(window, &pos) || client.right <= 0 || client.bottom <= 0)
++        return nullptr;
++
++      if (mask.rects.empty())
++        return CreateRectRgn(0, 0, 0, 0);
++
++      // SetWindowRgn uses window coordinates, not back-buffer pixels.
++      const DWORD bytes = sizeof(RGNDATAHEADER) + mask.rects.size() * sizeof(RECT);
++      std::vector<DWORD> storage(bytes / sizeof(DWORD));
++      auto data = reinterpret_cast<RGNDATA*>(storage.data());
++      auto rects = reinterpret_cast<RECT*>(data->Buffer);
++      auto& header = data->rdh;
++      header.dwSize = sizeof(header);
++      header.iType = RDH_RECTANGLES;
++      const LONG x = pos.x - frame.left, y = pos.y - frame.top;
++      header.rcBound = { x, y, x + client.right, y + client.bottom };
++      for (auto r : mask.rects) {
++        r.left   = x + MulDiv(r.left,   client.right,  mask.width);
++        r.right  = x + MulDiv(r.right,  client.right,  mask.width);
++        r.top    = y + MulDiv(r.top,    client.bottom, mask.height);
++        r.bottom = y + MulDiv(r.bottom, client.bottom, mask.height);
++        if (r.left < r.right && r.top < r.bottom)
++          rects[header.nCount++] = r;
++      }
++      header.nRgnSize = header.nCount * sizeof(RECT);
++      return ExtCreateRegion(nullptr, sizeof(header) + header.nRgnSize, data);
++    }
++
++    void apply(HWND window, WindowState& state, const Mask& mask) {
++      HRGN region = makeRegion(window, mask);
++      if (!region)
++        return;
++      HRGN old = CreateRectRgn(0, 0, 0, 0);
++      bool shaped = old && GetWindowRgn(window, old) != ERROR;
++      if (state.applied && shaped && EqualRgn(old, region)) {
++        DeleteObject(old);
++        DeleteObject(region);
++        return;
++      }
++
++      if (!state.applied) {
++        if (shaped)
++          state.original = old;
++        auto style = GetWindowLongW(window, GWL_EXSTYLE);
++        state.transparent = (style & WS_EX_TRANSPARENT) != 0;
++        if (state.transparent)
++          SetWindowLongW(window, GWL_EXSTYLE, style & ~WS_EX_TRANSPARENT);
++        state.applied = true;
++      }
++      if (old && old != state.original)
++        DeleteObject(old);
++      if (!SetWindowRgn(window, region, FALSE)) {
++        DeleteObject(region);
++        restore(window, state);
++      }
++    }
++
++    LRESULT CALLBACK windowProc(HWND window, UINT msg, WPARAM wp, LPARAM lp,
++                                UINT_PTR id, DWORD_PTR) {
++      // Wine hit-tests the Win32 region even during a Wayland implicit
++      // grab. A fast drag can leave the last sampled silhouette and lose
++      // motion and button-up. Drop the shape only for a press on our HWND.
++      if (unity.applied && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK)
++       && !unity.pressed && GetPropW(window, targetProp) == unity.latest.target)
++        unity.pressed = SetWindowRgn(window, nullptr, FALSE) != 0;
++
++      if (unity.pressed && (msg == WM_LBUTTONUP || msg == WM_CANCELMODE
++       || msg == WM_CAPTURECHANGED || msg == WM_KILLFOCUS
++       || (msg == WM_MOUSEMOVE && !(wp & MK_LBUTTON))
++       || (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE))) {
++        unity.pressed = false;
++        if (GetPropW(window, targetProp) == unity.latest.target)
++          apply(window, unity, unity.latest);
++      }
++
++      if (msg == WM_WINDOWPOSCHANGING && GetPropW(window, targetProp) && !GetPropW(window, layerProp))
++        limitSize(window, *reinterpret_cast<WINDOWPOS*>(lp));
++      if (msg == WM_STYLECHANGING && wp == WPARAM(GWL_EXSTYLE) && unity.applied
++       && GetPropW(window, targetProp)) {
++        // UniWindowController would otherwise turn the entire input
++        // region off based on a cursor position which can become stale.
++        auto style = reinterpret_cast<STYLESTRUCT*>(lp);
++        unity.transparent = (style->styleNew & WS_EX_TRANSPARENT) != 0;
++        style->styleNew &= ~WS_EX_TRANSPARENT;
++      }
++      if (msg == updateMessage() || msg == WM_NCDESTROY) {
++        Mask mask;
++        {
++          std::lock_guard guard(lock);
++          mask = std::move(pending);
++          pending = {};
++          posted = false;
++        }
++        auto target = GetPropW(window, targetProp);
++        if (!target || msg == WM_NCDESTROY) {
++          RemoveWindowSubclass(window, windowProc, id);
++          if (msg != WM_NCDESTROY)
++            restore(window, unity);
++          else {
++            if (unity.original)
++              DeleteObject(unity.original);
++            unity = {};
++          }
++          std::lock_guard guard(lock);
++          recipient = nullptr;
++        } else if (target == mask.target) {
++          if (mask.width && keepWindowed(window)) {
++            // Keep sampling, but never reshape a moving character. Also
++            // recover if the button was released outside the window.
++            if (unity.pressed) {
++              int button = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
++              unity.pressed = target == unity.latest.target && (GetAsyncKeyState(button) & 0x8000);
++            }
++            unity.latest = std::move(mask);
++            if (!unity.pressed)
++              apply(window, unity, unity.latest);
++          } else {
++            restore(window, unity);
++          }
++        }
++        if (msg != WM_NCDESTROY)
++          return 0;
++      }
++      return DefSubclassProc(window, msg, wp, lp);
++    }
++
++    // SetWindowSubclass is thread-affine. Bootstrap it with just the
++    // first private message on Unity's own thread, then remove the hook.
++    LRESULT CALLBACK install(int code, WPARAM wp, LPARAM lp) {
++      if (code == HC_ACTION && wp == PM_REMOVE) {
++        auto msg = reinterpret_cast<MSG*>(lp);
++        if (msg->message == updateMessage()) {
++          std::lock_guard guard(lock);
++          if (msg->hwnd == recipient && bootstrap) {
++            UnhookWindowsHookEx(bootstrap);
++            bootstrap = nullptr;
++            if (!SetWindowSubclass(recipient, windowProc, 1, 0)) {
++              posted = false;
++              recipient = nullptr;
++            }
++          }
++        }
++      }
++      return CallNextHookEx(nullptr, code, wp, lp);
++    }
++
++    void queueMask(HWND window, Mask mask) {
++      std::lock_guard guard(lock);
++      // The first window may have been destroyed before its thread picked
++      // up our bootstrap message. Do not strand a replacement Unity HWND.
++      if (recipient && !IsWindow(recipient)) {
++        if (bootstrap)
++          UnhookWindowsHookEx(bootstrap);
++        bootstrap = nullptr;
++        recipient = nullptr;
++        posted = false;
++        pending = {};
++      }
++      if (!recipient) {
++        DWORD pid = 0;
++        DWORD tid = GetWindowThreadProcessId(window, &pid);
++        if (!tid || pid != GetCurrentProcessId() || !updateMessage())
++          return;
++        bootstrap = SetWindowsHookExW(WH_GETMESSAGE, install, nullptr, tid);
++        if (!bootstrap)
++          return;
++        recipient = window;
++      }
++      if (window != recipient)
++        return;
++      pending = std::move(mask);
++      if (!posted) {
++        posted = PostMessageW(window, updateMessage(), 0, 0);
++        if (!posted && bootstrap) {
++          UnhookWindowsHookEx(bootstrap);
++          bootstrap = nullptr;
++          recipient = nullptr;
++        }
++      }
++    }
++
++    // Group the active blocks of each scan band into sorted runs. A
++    // sparse noisy frame must not generate unbounded Wayland requests.
++    bool buildMask(Mask& mask, const D3D11_MAPPED_SUBRESOURCE& image, UINT block, bool compact) {
++      mask.rects.clear();
++      for (UINT y = 0; y < mask.height; y += block) {
++        const UINT bottom = std::min(y + block, mask.height);
++        UINT start = mask.width;
++        for (UINT x = 0; x < mask.width; x += block) {
++          const UINT right = std::min(x + block, mask.width);
++          bool hit = false;
++          // Coarsening combines the same 8x8 flags with OR. The last
++          // block of a row may be partial, and the row may have padding.
++          const UINT step = compact ? 8 : 1;
++          for (UINT j = y; !hit && j < bottom; j += step) {
++            auto row = static_cast<const BYTE*>(image.pData) + (j / step) * image.RowPitch;
++            if (compact) {
++              for (UINT i = x; !hit && i < right; i += 8)
++                hit = (row[i / 8] & 1) != 0;
++              continue;
++            }
++
++            // Both RGBA8 and BGRA8 store alpha in byte 3. Reduce
++            // eight pixels at once on the common, fully aligned path.
++            auto pixels = reinterpret_cast<const uint32_t*>(row);
++            uint32_t bits = 0;
++            if (right - x == 8) {
++              for (UINT i = 0; i < 8; i++)
++                bits |= pixels[x + i];
++            } else {
++              for (UINT i = x; i < right; i++)
++                bits |= pixels[i];
++            }
++            hit = (bits & 0xf0000000u) != 0;
++          }
++          if (hit && start == mask.width)
++            start = x;
++          if (start < mask.width && (!hit || right == mask.width)) {
++            if (mask.rects.size() == maxRects)
++              return false;
++            mask.rects.push_back({ LONG(start), LONG(y), LONG(hit ? right : x), LONG(bottom) });
++            start = mask.width;
++          }
++        }
++      }
++      return true;
++    }
++  }
++
++  void GoghInput::sample(HWND window, IDXGIVkSwapChain* presenter) {
++    const auto now = GetTickCount64();
++    if (!m_pending && !m_incremental && now < m_next)
++      return;
++    auto target = GetPropW(window, targetProp);
++    if (target != m_target) {
++      m_target = target;
++      m_next = 0;
++      m_incremental = FALSE;
++      m_reducer = nullptr;
++      m_staging = nullptr;
++      m_pending = false;
++      m_failed = false;
++    }
++    if (!target || m_failed) {
++      m_next = now + 100;
++      return;
++    }
++
++    Com<ID3D11Texture2D> source;
++    auto disable = [&] {
++      queueMask(window, Mask{target, 0, 0, {}});
++      m_failed = true;
++      m_incremental = FALSE;
++      m_reducer = nullptr;
++      m_staging = nullptr;
++    };
++    if (FAILED(presenter->GetImage(0, IID_PPV_ARGS(&source)))) {
++      Logger::warn("Gogh: cannot read D3D11 back buffer");
++      return disable();
++    }
++    D3D11_TEXTURE2D_DESC desc;
++    source->GetDesc(&desc);
++
++    // Distinct back buffers can produce the same rounded mask dimensions.
++    if (desc.Width != m_source.Width || desc.Height != m_source.Height
++     || desc.Format != m_source.Format || desc.SampleDesc.Count != m_source.SampleDesc.Count) {
++      m_source = desc;
++      m_incremental = FALSE;
++      m_reducer = nullptr;
++      m_staging = nullptr;
++      m_pending = false;
++    }
++
++    Com<ID3D11Device> device;
++    source->GetDevice(&device);
++    Com<ID3D11DeviceContext> context;
++    device->GetImmediateContext(&context);
++
++    auto allocate = [&] {
++      m_staging = nullptr;
++      auto staging = desc;
++      staging.Usage = D3D11_USAGE_STAGING;
++      staging.BindFlags = staging.MiscFlags = 0;
++      staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++      if (m_reducer) {
++        staging.Width = (desc.Width + 31) / 32;
++        staging.Height = (desc.Height + 7) / 8;
++        staging.Format = DXGI_FORMAT_R8G8B8A8_UINT;
++      }
++      return SUCCEEDED(device->CreateTexture2D(&staging, nullptr, &m_staging));
++    };
++
++    if (!m_staging) {
++      if (desc.SampleDesc.Count != 1 || (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM
++       && desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
++       && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) {
++        Logger::warn("Gogh: unsupported alpha input format");
++        return disable();
++      }
++      if (SUCCEEDED(presenter->QueryInterface(IID_PPV_ARGS(&m_reducer))) && !allocate())
++        m_reducer = nullptr;
++      if (!m_reducer && !allocate()) {
++        Logger::warn("Gogh: cannot allocate alpha staging texture");
++        return disable();
++      }
++      Logger::info(str::format("Gogh: sampling alpha input ", desc.Width, "x", desc.Height,
++        m_reducer ? " (GPU 8x8 mask)" : " (CPU fallback)"));
++    }
++
++    if (m_pending) {
++      D3D11_MAPPED_SUBRESOURCE image = {};
++      HRESULT hr = context->Map(m_staging.ptr(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &image);
++      if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
++        return;
++      m_pending = false;
++      if (FAILED(hr)) {
++        Logger::warn("Gogh: alpha readback failed");
++        return disable();
++      }
++      Mask mask = { target, desc.Width, desc.Height, {} };
++      // Coarsen pathological, noisy frames instead of keeping a
++      // stale mask at the previous position indefinitely.
++      for (UINT block = 8; !buildMask(mask, image, block, m_reducer != nullptr); block *= 2) { }
++      context->Unmap(m_staging.ptr(), 0);
++      queueMask(window, std::move(mask));
++    }
++    // Damage needs the current frame. Maintain the independent 80 ms
++    // cadence and asynchronous readback for the Win32 input region.
++    if (now >= m_next || m_incremental) {
++      if (m_reducer && FAILED(m_reducer->QueueAlphaMask(m_staging.ptr(), &m_incremental))) {
++        Logger::warn("Gogh: GPU alpha mask unavailable, using full readback");
++        m_incremental = FALSE;
++        m_reducer = nullptr;
++        if (!allocate())
++          return disable();
++      }
++      if (!m_reducer)
++        context->CopyResource(m_staging.ptr(), source.ptr());
++      if (now >= m_next) {
++        m_pending = true;
++        m_next = now + 80;
++      }
++    }
++  }
++}
+diff --git a/src/dxgi/dxgi_gogh.h b/src/dxgi/dxgi_gogh.h
+new file mode 100644
+index 0000000..dd1668e
+--- /dev/null
++++ b/src/dxgi/dxgi_gogh.h
+@@ -0,0 +1,24 @@
++#pragma once
++
++#include "../d3d11/d3d11_interfaces.h"
++
++namespace dxvk {
++
++  // One sampler per Unity swap chain. Never hold a reference to a back
++  // buffer between presents (in particular, across ResizeBuffers).
++  class GoghInput {
++  public:
++    void sample(HWND window, IDXGIVkSwapChain* presenter);
++
++  private:
++    Com<ID3D11GoghSwapChain> m_reducer;
++    D3D11_TEXTURE2D_DESC m_source = {};
++    Com<ID3D11Texture2D> m_staging;
++    HANDLE m_target = nullptr;
++    ULONGLONG m_next = 0;
++    BOOL m_incremental = FALSE;
++    bool m_pending = false;
++    bool m_failed = false;
++  };
++
++}
+diff --git a/src/dxgi/dxgi_swapchain.cpp b/src/dxgi/dxgi_swapchain.cpp
+index 429ec50..88c50fa 100644
+--- a/src/dxgi/dxgi_swapchain.cpp
++++ b/src/dxgi/dxgi_swapchain.cpp
+@@ -37,6 +37,9 @@ namespace dxvk {
+     m_presenter->QueryInterface(__uuidof(IDXGIVkSwapChain3), reinterpret_cast<void**>(&m_presenter3));
+
+     m_frameRateOption = m_factory->GetOptions()->maxFrameRate;
++    if (hWnd && !m_is_d3d12 && m_factory->GetOptions()->goghComposition
++     && env::getEnvVar("GOGH_WAYLAND_ALPHA_INPUT") == "1")
++      m_goghInput = std::make_unique<GoghInput>();
+
+     // Query monitor info form DXVK's DXGI factory, if available
+     m_factory->QueryInterface(__uuidof(IDXGIVkMonitorInfo), reinterpret_cast<void**>(&m_monitorInfo));
+@@ -403,6 +406,8 @@ namespace dxvk {
+         m_compositionSurface->bindWindow(target);
+         m_compositionSurface = nullptr;
+       }
++      if (m_goghInput && !(PresentFlags & DXGI_PRESENT_TEST))
++        m_goghInput->sample(m_window, m_presenter.ptr());
+       hr = m_presenter->Present(SyncInterval, PresentFlags, pPresentParameters);
+     }
+
+@@ -491,6 +496,10 @@ namespace dxvk {
+     if (FAILED(hr))
+       return hr;
+
++    // Discard pending readbacks and retry a previously unsupported format.
++    if (m_goghInput)
++      m_goghInput = std::make_unique<GoghInput>();
++
+     if (m_is_d3d12 && !m_fullscreenResizeFrom.width
+      && (oldSize.width != m_desc.Width || oldSize.height != m_desc.Height))
+       m_fullscreenResizeFrom = oldSize;
+diff --git a/src/dxgi/dxgi_swapchain.h b/src/dxgi/dxgi_swapchain.h
+index af6f139..6c0e57b 100644
+--- a/src/dxgi/dxgi_swapchain.h
++++ b/src/dxgi/dxgi_swapchain.h
+@@ -7,6 +7,7 @@
+ #include "dxgi_monitor.h"
+ #include "dxgi_object.h"
+ #include "dxgi_surface.h"
++#include "dxgi_gogh.h"
+
+ #include "../d3d11/d3d11_interfaces.h"
+
+@@ -196,6 +197,7 @@ namespace dxvk {
+     bool                            m_ModeChangeInProgress = false;
+     bool                            m_deferredFullscreen = false;
+     VkExtent2D                      m_fullscreenResizeFrom = {};
++    std::unique_ptr<GoghInput>      m_goghInput;
+
+     Com<IDXGIVkSwapChain>           m_presenter;
+     Com<IDXGIVkSwapChain1>          m_presenter1;
+diff --git a/src/dxgi/meson.build b/src/dxgi/meson.build
+index a9ed5e7..19a000d 100644
+--- a/src/dxgi/meson.build
++++ b/src/dxgi/meson.build
+@@ -5,6 +5,7 @@ dxgi_src = [
+   'dxgi_enums.cpp',
+   'dxgi_factory.cpp',
+   'dxgi_format.cpp',
++  'dxgi_gogh.cpp',
+   'dxgi_main.cpp',
+   'dxgi_monitor.cpp',
+   'dxgi_options.cpp',
+@@ -18,7 +19,7 @@ dxgi_link_depends = []
+ dxgi_extra_dep    = []
+
+ if platform == 'windows'
+-  dxgi_extra_dep    += [ cpp.find_library('version') ]
++  dxgi_extra_dep    += [ cpp.find_library('version'), cpp.find_library('comctl32') ]
+ else
+   dxgi_ld_args      += [ '-Wl,--version-script', join_paths(meson.current_source_dir(), 'dxgi.sym') ]
+   dxgi_link_depends += files('dxgi.sym')
