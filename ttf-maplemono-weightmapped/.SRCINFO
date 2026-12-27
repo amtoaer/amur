@@ -1,0 +1,20 @@
+pkgbase = ttf-maplemono-weightmapped
+	pkgdesc = Unhinted Maple Mono NF with three mapped weights
+	pkgver = 7.9
+	pkgrel = 2
+	url = https://github.com/subframe7536/maple-font
+	arch = any
+	license = OFL-1.1
+	makedepends = python-fonttools
+	provides = ttf-font-nerd
+	provides = ttf-maplemono-nf-unhinted=7.9
+	conflicts = ttf-maplemono-nf
+	conflicts = ttf-maplemono-nf-unhinted
+	conflicts = ttf-maplemono-nf-misans-weightmapped
+	options = !strip
+	source = vendor-MapleMono-NF-unhinted-7.9.zip
+	source = remap-maplemono.py
+	sha256sums = 8248d6260660be1066b5ebe90d25131582df8383f38db1c284dd1f2dc9d2b46e
+	sha256sums = 825eaa9355b18f13a0d47aea64ee79c55c2163ceb141018153fad20512340ebf
+
+pkgname = ttf-maplemono-weightmapped

@@ -1,0 +1,32 @@
+# Maintainer: amtoaer
+
+pkgname=ttf-maplemono-weightmapped
+pkgver=7.9
+pkgrel=2
+pkgdesc='Unhinted Maple Mono NF with three mapped weights'
+arch=('any')
+url='https://github.com/subframe7536/maple-font'
+license=('OFL-1.1')
+makedepends=('python-fonttools')
+provides=('ttf-font-nerd' "ttf-maplemono-nf-unhinted=$pkgver")
+conflicts=('ttf-maplemono-nf' 'ttf-maplemono-nf-unhinted' 'ttf-maplemono-nf-misans-weightmapped')
+options=('!strip')
+# The unmodified MapleMono-NF-unhinted.zip asset from the upstream v7.9 release.
+source=(
+  "vendor-MapleMono-NF-unhinted-$pkgver.zip"
+  'remap-maplemono.py'
+)
+sha256sums=(
+  '8248d6260660be1066b5ebe90d25131582df8383f38db1c284dd1f2dc9d2b46e'
+  '825eaa9355b18f13a0d47aea64ee79c55c2163ceb141018153fad20512340ebf'
+)
+
+build() {
+  python "$srcdir/remap-maplemono.py" "$srcdir" "$srcdir/remapped" "$pkgver-$pkgrel"
+}
+
+package() {
+  install -d "$pkgdir/usr/share/fonts/TTF"
+  install -m644 "$srcdir/remapped/"*.ttf "$pkgdir/usr/share/fonts/TTF/"
+  install -Dm644 "$srcdir/LICENSE.txt" "$pkgdir/usr/share/licenses/$pkgname/LICENSE.txt"
+}

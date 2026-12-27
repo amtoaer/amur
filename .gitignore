@@ -16,3 +16,7 @@
 /astral-game-bin/astral-game-*-LICENSE
 /astral-game-bin/astral-game-*-ADDITIONAL-TERMS.md
 /astral-game-bin/astral-game-*-THIRD-PARTY-NOTICES.md
+
+# Font source archives are part of the offline build inputs.
+!/ttf-maplemono-weightmapped/vendor-MapleMono-NF-unhinted-*.zip
+!/ttf-misans-global-weightmapped/vendor-misans-flourite-*.tar.zst

@@ -1,0 +1,26 @@
+pkgbase = ttf-misans-global-weightmapped
+	pkgdesc = MiSans Global firmware fonts with four mapped weights and language-aware fallback
+	pkgver = 4.009
+	pkgrel = 3
+	url = https://hyperos.mi.com/font/
+	arch = any
+	license = LicenseRef-MiSans
+	makedepends = python-fonttools
+	depends = fontconfig
+	provides = ttf-misans=4.009
+	conflicts = misans
+	conflicts = misans-fontconfig
+	conflicts = ttf-misans
+	conflicts = otf-misans
+	conflicts = woff-misans
+	conflicts = woff2-misans
+	conflicts = ttf-misans-weightmapped
+	conflicts = ttf-jetbrains-mono-nerd-misans-weightmapped
+	conflicts = ttf-programming-mono-nerd-misans-weightmapped
+	options = !strip
+	source = vendor-misans-flourite-OS3.0.2.0.WPRCNXM.tar.zst
+	source = remap-fonts.py
+	sha256sums = ad89b825052cbb9ba4051cdb7660726b46646cee67e65d20691de1b7fcdcb868
+	sha256sums = 51d7198f601e90e323341205f890d258a3149fb0c56f06e2e262b280110cb747
+
+pkgname = ttf-misans-global-weightmapped

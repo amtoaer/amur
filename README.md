@@ -24,6 +24,15 @@ PROTON_ENABLE_WAYLAND=1 GOGH_WAYLAND_DAMAGE=0 %command%
 
 若希望角色显示在全屏应用上方，在 `%command%` 前加 `GOGH_WAYLAND_LAYER=overlay`。修改启动选项后需重开游戏。
 
+### 调整界面和代码字重，按语言回退字体
+
+这两个包通过重新映射字重，让界面正文和代码显示得更粗。可以单独使用，也可以在编辑器里按 `Maple Mono NF, MiSans` 的顺序设置字体，让英文代码和图标优先使用等宽字体，中文等缺失字符由 MiSans 补齐。
+
+两个包的原始字体和许可文件都随仓库提供。准备好构建依赖后，可以直接在包目录中运行 `makepkg` 离线构建。
+
+- [`ttf-maplemono-weightmapped`](ttf-maplemono-weightmapped/README.md) 提供无 Hinting 的 Maple Mono NF，保留 Nerd Font 图标。只安装 Light、Medium 和 Bold 三个直立字重。与 `ttf-maplemono-nf`、`ttf-maplemono-nf-unhinted` 及旧版合包冲突。
+- [`ttf-misans-global-weightmapped`](ttf-misans-global-weightmapped/README.md) 为 MiSans Global 提供四档字重，按语言匹配简繁中文、日文、韩文等字形，用 MiSans L3 补充生僻字。Fontconfig 规则仅在字体列表包含 `MiSans` 时生效。与常见 MiSans 字体包、`misans-fontconfig` 及旧版合包冲突。
+
 ## 通过 paru 安装
 
 在 `~/.config/paru/paru.conf` 中添加以下配置。
@@ -45,6 +54,8 @@ paru -Sl amur-src
 ```bash
 paru -S amur-src/astral-game-bin
 paru -S amur-src/proton-ge-gogh
+paru -S amur-src/ttf-maplemono-weightmapped
+paru -S amur-src/ttf-misans-global-weightmapped
 ```
 
 之后运行 `paru -Syu` 时会一并检查已安装包的更新。

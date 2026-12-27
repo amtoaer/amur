@@ -1,0 +1,50 @@
+# Maintainer: amtoaer
+
+pkgname=ttf-misans-global-weightmapped
+pkgver=4.009
+pkgrel=3
+pkgdesc='MiSans Global firmware fonts with four mapped weights and language-aware fallback'
+arch=('any')
+url='https://hyperos.mi.com/font/'
+license=('LicenseRef-MiSans')
+depends=('fontconfig')
+makedepends=('python-fonttools')
+provides=("ttf-misans=$pkgver")
+conflicts=(
+  'misans'
+  'misans-fontconfig'
+  'ttf-misans'
+  'otf-misans'
+  'woff-misans'
+  'woff2-misans'
+  'ttf-misans-weightmapped'
+  'ttf-jetbrains-mono-nerd-misans-weightmapped'
+  'ttf-programming-mono-nerd-misans-weightmapped'
+)
+options=('!strip')
+source=(
+  'vendor-misans-flourite-OS3.0.2.0.WPRCNXM.tar.zst'
+  'remap-fonts.py'
+)
+sha256sums=('ad89b825052cbb9ba4051cdb7660726b46646cee67e65d20691de1b7fcdcb868' '51d7198f601e90e323341205f890d258a3149fb0c56f06e2e262b280110cb747')
+
+build() {
+  python "$srcdir/remap-fonts.py" build "$srcdir/vendor" "$srcdir/remapped" "$pkgver-$pkgrel"
+}
+
+check() {
+  python "$srcdir/remap-fonts.py" verify "$srcdir/vendor" "$srcdir/remapped" "$pkgver-$pkgrel"
+}
+
+package() {
+  install -d "$pkgdir/usr/share/fonts/TTF"
+  install -m644 "$srcdir/remapped/"*.ttf "$pkgdir/usr/share/fonts/TTF/"
+  install -Dm644 "$srcdir/vendor/MiSansL3.otf" "$pkgdir/usr/share/fonts/OTF/MiSansL3.otf"
+  install -Dm644 "$srcdir/vendor/MiSans-License.pdf" \
+    "$pkgdir/usr/share/licenses/$pkgname/MiSans-License.pdf"
+
+  local conf=75-misans-global-weightmapped.conf
+  install -Dm644 "$srcdir/remapped/$conf" "$pkgdir/usr/share/fontconfig/conf.avail/$conf"
+  install -d "$pkgdir/usr/share/fontconfig/conf.default"
+  ln -s "../conf.avail/$conf" "$pkgdir/usr/share/fontconfig/conf.default/$conf"
+}
