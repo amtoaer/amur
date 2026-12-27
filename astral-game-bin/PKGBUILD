@@ -1,0 +1,57 @@
+# Contributor: Laoyou2333 <laoyou2333 at confidesk dot com>
+# Packaging based on AstralNext/AstralGame's packaging/aur.
+pkgname=astral-game-bin
+pkgver=1.8.4
+pkgrel=1
+pkgdesc='Astral Game virtual LAN client for multiplayer games'
+arch=('x86_64')
+url='https://next.astral.fan/game/'
+license=('GPL-3.0-only')
+depends=('gtk3' 'libayatana-appindicator' 'libayatana-indicator' 'ayatana-ido' 'libcap')
+makedepends=('patchelf')
+optdepends=('polkit: grant network capabilities from the application')
+provides=('astral-game')
+conflicts=('astral-game')
+install="$pkgname.install"
+options=('!strip' '!debug')
+_upstream='AstralNext/AstralGame'
+_license_source="https://raw.githubusercontent.com/${_upstream}/v${pkgver}"
+source=("https://github.com/${_upstream}/releases/download/v${pkgver}/astral-game-${pkgver}-linux-x64.tar.gz"
+        'fan.astral.next.game.desktop'
+        "astral-game-${pkgver}-LICENSE::${_license_source}/LICENSE"
+        "astral-game-${pkgver}-ADDITIONAL-TERMS.md::${_license_source}/ADDITIONAL-TERMS.md"
+        "astral-game-${pkgver}-THIRD-PARTY-NOTICES.md::${_license_source}/THIRD-PARTY-NOTICES.md")
+sha256sums=('774d071514bbc00672e9e5fd8aa58d1bea8a2fa038124b3575138ec018171157'
+            'b2de1e06225eb6e865fd767b2f54b1073214e6e7d40ed998d2925a4851606795'
+            '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986'
+            '60cfc6e29380653c72400e84a48cbd556aaf0e73db46626ba4e304bcd137582c'
+            'b9fb1090dbaf818b7d956aa7bf846c160006fc40eac4c0cca13a2c3f40dab829')
+
+package() {
+    # Flutter loads its assets and plugins relative to the real executable.
+    install -d "${pkgdir}/opt/astral-game" "${pkgdir}/usr/bin"
+    cp -a "${srcdir}/astral_game" "${srcdir}/data" "${srcdir}/lib" "${pkgdir}/opt/astral-game/"
+    ln -s "/opt/astral-game/astral_game" "${pkgdir}/usr/bin/astral-game"
+    ln -s "/opt/astral-game/astral_game" "${pkgdir}/usr/bin/astral_game"
+
+    # File capabilities can prevent glibc from expanding $ORIGIN. Use the installed
+    # path for the runner's dependencies and the Flutter engine's dlopen calls.
+    patchelf --force-rpath --set-rpath /opt/astral-game/lib "${pkgdir}/opt/astral-game/astral_game"
+    patchelf --force-rpath --set-rpath /opt/astral-game/lib "${pkgdir}/opt/astral-game/lib/libflutter_linux_gtk.so"
+
+    # The plugins inherit the runner's RPATH. Drop the upstream CI build path.
+    local plugin
+    for plugin in "${pkgdir}/opt/astral-game/lib/"*_plugin.so; do
+        patchelf --remove-rpath "$plugin"
+    done
+
+    install -Dm644 "${srcdir}/fan.astral.next.game.desktop" \
+        "${pkgdir}/usr/share/applications/fan.astral.next.game.desktop"
+    install -Dm644 "${srcdir}/data/flutter_assets/assets/logo.png" \
+        "${pkgdir}/usr/share/icons/hicolor/512x512/apps/astral-game.png"
+
+    local license_dir="${pkgdir}/usr/share/licenses/${pkgname}"
+    install -Dm644 "${srcdir}/astral-game-${pkgver}-LICENSE" "${license_dir}/LICENSE"
+    install -Dm644 "${srcdir}/astral-game-${pkgver}-ADDITIONAL-TERMS.md" "${license_dir}/ADDITIONAL-TERMS.md"
+    install -Dm644 "${srcdir}/astral-game-${pkgver}-THIRD-PARTY-NOTICES.md" "${license_dir}/THIRD-PARTY-NOTICES.md"
+}

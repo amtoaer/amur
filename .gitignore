@@ -12,3 +12,7 @@
 
 *.pkg.tar*
 *.src.tar*
+
+/astral-game-bin/astral-game-*-LICENSE
+/astral-game-bin/astral-game-*-ADDITIONAL-TERMS.md
+/astral-game-bin/astral-game-*-THIRD-PARTY-NOTICES.md
