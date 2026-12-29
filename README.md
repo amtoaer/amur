@@ -6,6 +6,8 @@ AMUR（Amtoaer's User Repository）收录我在 Arch Linux 上使用的自定义
 
 [`astral-game-bin`](astral-game-bin/README.md) 用于和异地好友通过虚拟局域网联机。可从应用菜单启动 Astral Game，也可直接打开 `astralgame://` 邀请链接。安装和升级时自动授予创建虚拟网卡所需的网络权限。与 `astral-game` 冲突。
 
+[`niri-grid-v3`](niri-grid-v3/README.md) 在 niri 的网格总览中平铺显示当前工作区的窗口，方便从重叠的浮窗中找到目标，也能恢复最小化的窗口。摇动鼠标可临时放大光标。网格默认向 Dux Shell 报告总览状态，可沿用总览背景模糊设置。仅适用于支持 x86-64-v3 的 CPU，与其他提供 `niri` 的包冲突。
+
 [`proton-ge-gogh`](proton-ge-gogh/README.md) 是为 Steam 版 gogh 定制的 GE-Proton。在 niri 上，陪伴角色通过原生 Wayland 的 layer-shell 跨工作区显示，点击即可互动或拖动，透明处的点击交给下方应用。默认使用 Top 层，遇到全屏应用时让位。
 
 本包可与原版 GE-Proton 共存，安装时会替换旧包 `ge-proton-amtoaer`。重启 Steam 后，在 gogh 的属性中选择带 `(gogh)` 的兼容工具。
@@ -53,6 +55,7 @@ paru -Sl amur-src
 
 ```bash
 paru -S amur-src/astral-game-bin
+paru -S amur-src/niri-grid-v3
 paru -S amur-src/proton-ge-gogh
 paru -S amur-src/ttf-maplemono-weightmapped
 paru -S amur-src/ttf-misans-global-weightmapped

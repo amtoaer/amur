@@ -1,0 +1,92 @@
+# Maintainer: amtoaer
+# Based on https://gitlab.archlinux.org/archlinux/packaging/packages/niri/-/blob/26.12-1/PKGBUILD
+pkgname=niri-grid-v3
+pkgver=26.12
+pkgrel=1
+pkgdesc='[x86-64-v3] Niri with grid overview, window minimization and shake-to-enlarge cursor'
+arch=('x86_64' 'x86_64_v3')
+url='https://github.com/amtoaer/niri'
+license=('GPL-3.0-or-later')
+depends=(
+    cairo glib2 glibc hicolor-icon-theme libdisplay-info libdisplay-info.so
+    libgcc libinput libpipewire libxkbcommon mesa pango pixman seatd
+    systemd-libs wayland xdg-desktop-portal-impl
+)
+makedepends=(clang git rust)
+optdepends=(
+    'alacritty: terminal in the default configuration'
+    'fuzzel: application launcher in the default configuration'
+    'gnome-control-center: global shortcuts portal'
+    'mako: notifications'
+    'org.freedesktop.secrets: Secret portal via oo7 or gnome-keyring'
+    'swaybg: wallpaper'
+    'swaylock: screen locker'
+    'waybar: status bar'
+    'xwayland-satellite: run X11 applications'
+    'xdg-desktop-portal-gtk: fallback desktop portal'
+    'xdg-desktop-portal-gnome: screencasting'
+)
+provides=("niri=$pkgver" wayland-compositor)
+conflicts=(niri)
+options=(strip !debug)
+
+# Pin the fork's v26.12 branch commit, not the upstream release tag.
+_commit=5693126d85dd0b31618b8df1bfb57b95337d8dc5
+source=("$pkgname-$_commit.tar.gz::https://codeload.github.com/amtoaer/niri/tar.gz/$_commit")
+sha256sums=('5bdb31cee7f7b41fe596007ee7cd6f4a5d0807557ac031941e87c1126af616ab')
+
+prepare() {
+    cd "niri-$_commit"
+    cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+_build_env() {
+    export NIRI_BUILD_COMMIT="${_commit:0:8}"
+    export CARGO_TARGET_DIR=target
+    # Override any native CPU settings from makepkg.conf for Rust and C/C++.
+    export RUSTFLAGS="$RUSTFLAGS -C target-cpu=x86-64-v3"
+    # Omit debug paths to generated C bindings in libspa-sys.
+    local flags='-march=x86-64-v3 -ffat-lto-objects -g0'
+    export CFLAGS="$CFLAGS $flags"
+    export CXXFLAGS="$CXXFLAGS $flags"
+}
+
+build() {
+    cd "niri-$_commit"
+    _build_env
+    cargo build --frozen --release --bin niri
+
+    local shell
+    for shell in bash fish zsh nushell; do
+        target/release/niri completions "$shell" > "$shell-completions"
+    done
+}
+
+check() {
+    cd "niri-$_commit"
+    _build_env
+    XDG_RUNTIME_DIR=$(mktemp -d)
+    export XDG_RUNTIME_DIR RAYON_NUM_THREADS=1
+    target/release/niri validate -c resources/default-config.kdl
+    target/release/niri msg --print-request action toggle-grid-overview
+    target/release/niri msg --print-request action minimize-window
+    cargo test --frozen --workspace --exclude niri-visual-tests
+    rmdir "$XDG_RUNTIME_DIR"
+}
+
+package() {
+    cd "niri-$_commit"
+    install -Dm755 -t "$pkgdir/usr/bin" target/release/niri resources/niri-session
+    install -Dm644 -t "$pkgdir/usr/lib/systemd/user" resources/{niri.service,niri-shutdown.target}
+    install -Dm644 -t "$pkgdir/usr/share/wayland-sessions" resources/niri.desktop
+    install -Dm644 -t "$pkgdir/usr/share/xdg-desktop-portal" resources/niri-portals.conf
+    install -Dm644 -t "$pkgdir/usr/share/applications" resources/rs.bxt.niri.desktop
+    install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/256x256/apps" resources/niri.png
+    install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/scalable/apps" resources/niri.svg
+    install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md resources/default-config.kdl docs/wiki/Grid-Overview.md
+
+    install -Dm644 bash-completions "$pkgdir/usr/share/bash-completion/completions/niri"
+    install -Dm644 fish-completions "$pkgdir/usr/share/fish/vendor_completions.d/niri.fish"
+    install -Dm644 zsh-completions "$pkgdir/usr/share/zsh/site-functions/_niri"
+    install -Dm644 nushell-completions "$pkgdir/usr/share/nushell/completions/niri.nu"
+}
