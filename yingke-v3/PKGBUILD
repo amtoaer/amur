@@ -1,0 +1,61 @@
+# Maintainer: amtoaer
+pkgname=yingke-v3
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='[x86-64-v3] Native Linux client for Hongguo short dramas with libmpv playback'
+arch=('x86_64' 'x86_64_v3')
+url='https://github.com/amtoaer/yingke'
+license=('GPL-3.0-only')
+depends=(
+    fontconfig glibc hicolor-icon-theme libcrypto-awslc libgcc libxkbcommon
+    'mpv>=1:0.42.0' libmpv.so vulkan-icd-loader wayland xdg-utils
+)
+makedepends=(git rust)
+checkdepends=(desktop-file-utils)
+optdepends=(
+    'noto-fonts-cjk: Chinese typefaces'
+    'yingke-ffmpeg-v3: transcode ByteVC2 streams for playback'
+)
+provides=("yingke=$pkgver")
+conflicts=(yingke)
+options=(strip !debug)
+source=("yingke-$pkgver.tar.gz::https://codeload.github.com/amtoaer/yingke/tar.gz/refs/tags/$pkgver")
+sha256sums=('496dc216ef856c1a7a314b5080c656d7f76a68b18289e3d44cd581f30d016e10')
+
+prepare() {
+    cd "yingke-$pkgver"
+    cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+_cargo() {
+    # Keep build and test flags identical so Cargo can reuse release artifacts.
+    local flags='-march=x86-64-v3 -ffat-lto-objects -g0'
+    CARGO_TARGET_DIR=target AWS_LC_SYS_USE_SYSTEM=1 \
+        RUSTFLAGS="$RUSTFLAGS -C target-cpu=x86-64-v3" \
+        CFLAGS="$CFLAGS $flags" CXXFLAGS="$CXXFLAGS $flags" \
+        cargo "$@" --frozen --release --workspace
+}
+
+build() {
+    cd "yingke-$pkgver"
+    _cargo build --bins
+}
+
+check() {
+    cd "yingke-$pkgver"
+    desktop-file-validate packaging/io.github.amtoaer.Yingke.desktop
+    target/release/yingke --version
+    _cargo test
+}
+
+package() {
+    cd "yingke-$pkgver"
+    install -Dm755 -t "$pkgdir/usr/bin" target/release/{yingke,yingke-mpv}
+    install -Dm644 -t "$pkgdir/usr/share/applications" packaging/io.github.amtoaer.Yingke.desktop
+    install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/scalable/apps" packaging/io.github.amtoaer.Yingke.svg
+    install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md Cargo.lock
+    cp -r docs "$pkgdir/usr/share/doc/$pkgname/"
+    install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE licenses/*
+    ln -s "../../licenses/$pkgname/LICENSE" "$pkgdir/usr/share/doc/$pkgname/LICENSE"
+    ln -s "../../licenses/$pkgname" "$pkgdir/usr/share/doc/$pkgname/licenses"
+}

@@ -26,6 +26,13 @@ PROTON_ENABLE_WAYLAND=1 GOGH_WAYLAND_DAMAGE=0 %command%
 
 若希望角色显示在全屏应用上方，在 `%command%` 前加 `GOGH_WAYLAND_LAYER=overlay`。修改启动选项后需重开游戏。
 
+### 用映刻观看红果短剧
+
+映刻支持在线追剧、弹幕、连播和续看。两个包都要求 CPU 支持 x86-64-v3。通常只需安装主包。如果某集或某档清晰度只提供 ByteVC2 片源，再加装转码组件。
+
+- [`yingke-v3`](yingke-v3/README.md) 提供映刻和配套的 libmpv 播放进程，与 `yingke` 冲突。内嵌播放需要 Wayland、Vulkan 和支持 DMA-BUF 的驱动，也可用 `yingke --window` 尝试独立窗口。
+- [`yingke-ffmpeg-v3`](yingke-ffmpeg-v3/README.md) 是主包的可选依赖，供映刻自动将 ByteVC2 转为 H.264。可与系统 FFmpeg 共存。
+
 ### 调整界面和代码字重，按语言回退字体
 
 这两个包通过重新映射字重，让界面正文和代码显示得更粗。可以单独使用，也可以在编辑器里按 `Maple Mono NF, MiSans` 的顺序设置字体，让英文代码和图标优先使用等宽字体，中文等缺失字符由 MiSans 补齐。
@@ -57,6 +64,8 @@ paru -Sl amur-src
 paru -S amur-src/astral-game-bin
 paru -S amur-src/niri-grid-v3
 paru -S amur-src/proton-ge-gogh
+paru -S amur-src/yingke-v3
+paru -S amur-src/yingke-v3 amur-src/yingke-ffmpeg-v3
 paru -S amur-src/ttf-maplemono-weightmapped
 paru -S amur-src/ttf-misans-global-weightmapped
 ```

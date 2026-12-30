@@ -1,0 +1,69 @@
+# Maintainer: amtoaer
+pkgname=yingke-ffmpeg-v3
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='[x86-64-v3] Optional ByteVC2 transcoder for Yingke'
+arch=('x86_64' 'x86_64_v3')
+url='https://github.com/amtoaer/yingke'
+license=('GPL-3.0-or-later')
+depends=(glibc)
+makedepends=(nasm)
+options=(strip !debug !lto)
+
+# Match the sources and codec selection in scripts/bytevc2.rs.
+_x264=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
+_ffmpeg=f6e945886e17c2cf882143bd98222b1bd66ffe28
+source=(
+    "yingke-$pkgver.tar.gz::https://codeload.github.com/amtoaer/yingke/tar.gz/refs/tags/$pkgver"
+    "x264-$_x264.tar.gz::https://codeload.github.com/mirror/x264/tar.gz/$_x264"
+    "jellyfin-ffmpeg-$_ffmpeg.tar.gz::https://codeload.github.com/jellyfin/jellyfin-ffmpeg/tar.gz/$_ffmpeg"
+)
+sha256sums=('496dc216ef856c1a7a314b5080c656d7f76a68b18289e3d44cd581f30d016e10'
+            'cd71a7515b0e9a012e1ac9b1f8415bebcaf6fc97d4db32286642ac4c0fbe24f9'
+            '05ed62f673ab735cf798870cd3eb31f3588286194fa4f000f2279e21059fd7d1')
+
+prepare() {
+    patch -d "jellyfin-ffmpeg-$_ffmpeg" -Np1 < "yingke-$pkgver/vendor/bytevc2/0001-add-bvc2-decoder.patch"
+    # BVC2 reuses VVC's DSP routines, but the standalone VVC decoder is disabled.
+    sed -i 's/CONFIG_VVC_DECODER/CONFIG_BVC2_DECODER/' "jellyfin-ffmpeg-$_ffmpeg/libavcodec/x86/vvc/Makefile"
+}
+
+build() {
+    local prefix="$srcdir/x264-install"
+    export CFLAGS="$CFLAGS -march=x86-64-v3"
+    export CXXFLAGS="$CXXFLAGS -march=x86-64-v3"
+
+    cd "$srcdir/x264-$_x264"
+    ./configure --prefix="$prefix" --enable-static --disable-cli
+    make
+    make install
+
+    cd "$srcdir/jellyfin-ffmpeg-$_ffmpeg"
+    export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
+    ./configure \
+        --cpu=x86-64-v3 --enable-x86asm \
+        --disable-everything --disable-doc --disable-debug --disable-autodetect \
+        --disable-ffplay --disable-ffprobe --enable-ffmpeg \
+        --enable-static --disable-shared --pkg-config-flags=--static \
+        --enable-protocol=file,pipe --enable-demuxer=mov --enable-muxer=mp4 \
+        --enable-decoder=bvc2,hevc,aac --enable-parser=hevc \
+        --enable-libx264 --enable-encoder=libx264,aac \
+        --enable-filter=scale,format,aresample \
+        --enable-gpl --enable-version3
+    make ffmpeg
+}
+
+check() {
+    cd "jellyfin-ffmpeg-$_ffmpeg"
+    ./ffmpeg -hide_banner -decoders | grep -w bvc2
+    ./ffmpeg -hide_banner -decoders | grep -w hevc
+    ./ffmpeg -hide_banner -encoders | grep -w libx264
+}
+
+package() {
+    install -Dm755 "jellyfin-ffmpeg-$_ffmpeg/ffmpeg" "$pkgdir/usr/bin/yingke-bvc2-ffmpeg"
+    install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" \
+        "x264-$_x264/COPYING" "jellyfin-ffmpeg-$_ffmpeg/COPYING.GPLv3" \
+        "yingke-$pkgver/LICENSE" "yingke-$pkgver/licenses/README.md"
+    install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" "yingke-$pkgver/vendor/bytevc2/README.md"
+}

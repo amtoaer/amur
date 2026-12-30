@@ -1,0 +1,21 @@
+pkgbase = yingke-ffmpeg-v3
+	pkgdesc = [x86-64-v3] Optional ByteVC2 transcoder for Yingke
+	pkgver = 0.2.0
+	pkgrel = 1
+	url = https://github.com/amtoaer/yingke
+	arch = x86_64
+	arch = x86_64_v3
+	license = GPL-3.0-or-later
+	makedepends = nasm
+	depends = glibc
+	options = strip
+	options = !debug
+	options = !lto
+	source = yingke-0.2.0.tar.gz::https://codeload.github.com/amtoaer/yingke/tar.gz/refs/tags/0.2.0
+	source = x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.gz::https://codeload.github.com/mirror/x264/tar.gz/b35605ace3ddf7c1a5d67a2eb553f034aef41d55
+	source = jellyfin-ffmpeg-f6e945886e17c2cf882143bd98222b1bd66ffe28.tar.gz::https://codeload.github.com/jellyfin/jellyfin-ffmpeg/tar.gz/f6e945886e17c2cf882143bd98222b1bd66ffe28
+	sha256sums = 496dc216ef856c1a7a314b5080c656d7f76a68b18289e3d44cd581f30d016e10
+	sha256sums = cd71a7515b0e9a012e1ac9b1f8415bebcaf6fc97d4db32286642ac4c0fbe24f9
+	sha256sums = 05ed62f673ab735cf798870cd3eb31f3588286194fa4f000f2279e21059fd7d1
+
+pkgname = yingke-ffmpeg-v3
