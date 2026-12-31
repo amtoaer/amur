@@ -1,6 +1,6 @@
 pkgbase = yingke-v3
 	pkgdesc = [x86-64-v3] Native Linux client for Hongguo short dramas with libmpv playback
-	pkgver = 0.2.0
+	pkgver = 0.2.1
 	pkgrel = 1
 	url = https://github.com/amtoaer/yingke
 	arch = x86_64
@@ -22,11 +22,11 @@ pkgbase = yingke-v3
 	depends = xdg-utils
 	optdepends = noto-fonts-cjk: Chinese typefaces
 	optdepends = yingke-ffmpeg-v3: transcode ByteVC2 streams for playback
-	provides = yingke=0.2.0
+	provides = yingke=0.2.1
 	conflicts = yingke
 	options = strip
 	options = !debug
-	source = yingke-0.2.0.tar.gz::https://codeload.github.com/amtoaer/yingke/tar.gz/refs/tags/0.2.0
-	sha256sums = 496dc216ef856c1a7a314b5080c656d7f76a68b18289e3d44cd581f30d016e10
+	source = yingke-0.2.1-efe2a1401ab9814de3e95e159f3f7cd3cd2b072b.tar.gz::https://codeload.github.com/amtoaer/yingke/tar.gz/efe2a1401ab9814de3e95e159f3f7cd3cd2b072b
+	sha256sums = d34fe9ccdbe2a3b6b0534214f858e10ac86e2e3a40a3c423fc66a86099520da3
 
 pkgname = yingke-v3

@@ -1,6 +1,6 @@
 # Maintainer: amtoaer
 pkgname=yingke-v3
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='[x86-64-v3] Native Linux client for Hongguo short dramas with libmpv playback'
 arch=('x86_64' 'x86_64_v3')
@@ -19,11 +19,13 @@ optdepends=(
 provides=("yingke=$pkgver")
 conflicts=(yingke)
 options=(strip !debug)
-source=("yingke-$pkgver.tar.gz::https://codeload.github.com/amtoaer/yingke/tar.gz/refs/tags/$pkgver")
-sha256sums=('496dc216ef856c1a7a314b5080c656d7f76a68b18289e3d44cd581f30d016e10')
+# Pin the corrected 0.2.1 tag. Its original target still reported 0.2.0.
+_commit=efe2a1401ab9814de3e95e159f3f7cd3cd2b072b
+source=("yingke-$pkgver-$_commit.tar.gz::https://codeload.github.com/amtoaer/yingke/tar.gz/$_commit")
+sha256sums=('d34fe9ccdbe2a3b6b0534214f858e10ac86e2e3a40a3c423fc66a86099520da3')
 
 prepare() {
-    cd "yingke-$pkgver"
+    cd "yingke-$_commit"
     cargo fetch --locked --target "$(rustc --print host-tuple)"
 }
 
@@ -37,19 +39,19 @@ _cargo() {
 }
 
 build() {
-    cd "yingke-$pkgver"
+    cd "yingke-$_commit"
     _cargo build --bins
 }
 
 check() {
-    cd "yingke-$pkgver"
+    cd "yingke-$_commit"
     desktop-file-validate packaging/io.github.amtoaer.Yingke.desktop
-    target/release/yingke --version
+    target/release/yingke --version | grep -F "映刻 $pkgver "
     _cargo test
 }
 
 package() {
-    cd "yingke-$pkgver"
+    cd "yingke-$_commit"
     install -Dm755 -t "$pkgdir/usr/bin" target/release/{yingke,yingke-mpv}
     install -Dm644 -t "$pkgdir/usr/share/applications" packaging/io.github.amtoaer.Yingke.desktop
     install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/scalable/apps" packaging/io.github.amtoaer.Yingke.svg
